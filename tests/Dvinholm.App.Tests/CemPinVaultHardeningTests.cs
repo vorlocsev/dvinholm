@@ -3,7 +3,7 @@ using System.Security.Cryptography;
 namespace Dvinholm.App.Tests;
 
 /// <summary>
-/// Eight synthetic, Windows-only DPAPI vault checks. No live CEM, PIN search
+/// Synthetic Windows-only DPAPI vault checks. No live CEM, PIN search
 /// transport, vehicle identifier or real user vault is ever accessed.
 /// </summary>
 public sealed class CemPinVaultHardeningTests
@@ -117,7 +117,7 @@ public sealed class CemPinVaultHardeningTests
             Assert.Equal(-1, encoded.AsSpan().IndexOf(
                 new byte[] { 0x12, 0x34, 0x56, 0x78, 0x90, 0x12 }));
             Assert.Single(store.List().Entries);
-            using var restored = store.Load(record.Id);
+            using var restored = store.Load(record);
             Assert.True(restored.TryReveal(bytes =>
                 Assert.True(bytes.SequenceEqual(new byte[] { 0x12, 0x34, 0x56, 0x78, 0x90, 0x12 }))));
         });
@@ -139,12 +139,12 @@ public sealed class CemPinVaultHardeningTests
     public void OversizedRecordIsUnreadableAndNeverDisclosesItsContents() =>
         InVault((folder, store) =>
         {
-            Directory.CreateDirectory(folder);
-            var id = Guid.NewGuid();
-            File.WriteAllBytes(Path.Combine(folder, id.ToString("N") + ".dpapi"),
+            using var candidate = SyntheticAdapterCandidate();
+            var selected = store.Save(candidate, 30682981);
+            File.WriteAllBytes(Path.Combine(folder, selected.Id.ToString("N") + ".dpapi"),
                 new byte[8193]);
             Assert.Equal(1, store.List().UnavailableCount);
-            var ex = Assert.Throws<InvalidOperationException>(() => store.Load(id));
+            var ex = Assert.Throws<InvalidOperationException>(() => store.Load(selected));
             Assert.DoesNotContain(folder, ex.ToString());
             Assert.DoesNotContain("123456789012", ex.ToString());
         });
@@ -158,8 +158,11 @@ public sealed class CemPinVaultHardeningTests
             var second = Guid.NewGuid();
             File.Move(Path.Combine(folder, saved.Id.ToString("N") + ".dpapi"),
                 Path.Combine(folder, second.ToString("N") + ".dpapi"));
-            Assert.Throws<InvalidOperationException>(() => store.Load(second));
-            Assert.Equal(1, store.List().UnavailableCount);
+            var inventory = store.List();
+            Assert.Equal(1, inventory.UnavailableCount);
+            var renamed = Assert.Single(inventory.UnavailableRecords);
+            Assert.Equal(second, renamed.Id);
+            Assert.Throws<InvalidOperationException>(() => store.Load(saved with { Snapshot = renamed }));
         });
 
     [Fact]
@@ -171,10 +174,13 @@ public sealed class CemPinVaultHardeningTests
             var file = Path.Combine(folder, saved.Id.ToString("N") + ".dpapi");
             using (new FileStream(file, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
             {
-                Assert.Throws<InvalidOperationException>(() => store.Load(saved.Id));
-                Assert.Equal(1, store.List().UnavailableCount);
+                Assert.Throws<InvalidOperationException>(() => store.Load(saved));
+                var locked = store.List();
+                Assert.Equal(1, locked.UnavailableCount);
+                Assert.Empty(locked.UnavailableRecords);
+                Assert.Throws<InvalidOperationException>(() => store.Delete(saved));
             }
-            using var restored = store.Load(saved.Id);
+            using var restored = store.Load(saved);
             Assert.True(restored.IsAvailable);
         });
 
@@ -208,7 +214,7 @@ public sealed class CemPinVaultHardeningTests
             Assert.DoesNotContain("PRIVATE PIN NEVER LOG", ex.ToString());
             Assert.Single(Directory.GetFiles(folder, "*.dpapi"));
             Assert.Empty(Directory.GetFiles(folder, "*.tmp"));
-            using var restored = store.Load(original.Id);
+            using var restored = store.Load(original);
             Assert.True(restored.IsAvailable);
         });
 
@@ -220,9 +226,9 @@ public sealed class CemPinVaultHardeningTests
             using var second = SyntheticAdapterCandidate();
             var a = store.Save(first, 30682981);
             var b = store.Save(second, 30682981);
-            store.Delete(a.Id);
-            store.Delete(a.Id);
-            Assert.Throws<InvalidOperationException>(() => store.Load(a.Id));
+            store.Delete(a);
+            store.Delete(a);
+            Assert.Throws<InvalidOperationException>(() => store.Load(a));
             Assert.Equal(b.Id, Assert.Single(store.List().Entries).Id);
         });
 
@@ -234,10 +240,10 @@ public sealed class CemPinVaultHardeningTests
             var oldRecord = store.Save(first, 30682981);
             using var second = SyntheticAdapterCandidate();
             var newRecord = store.Save(second, 30682981);
-            var previous = store.Load(oldRecord.Id);
+            var previous = store.Load(oldRecord);
             using var oldResult = CemPinAttemptResult.Restored(previous);
             Assert.True(previous.IsAvailable);
-            var next = store.Load(newRecord.Id);
+            var next = store.Load(newRecord);
             oldResult.Dispose();
             Assert.False(previous.IsAvailable);
             using var newResult = CemPinAttemptResult.Restored(next);

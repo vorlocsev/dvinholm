@@ -220,13 +220,17 @@ jobs:
           "Native x64 Release ZIP + metadata: $passed/8 safe offline checks; no physical J2534 test was run." | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       # Exercise the real native x64 managed test host, not only a x64 PE
-      # publish. Run thirteen relevant suites with virtual adapters /
-      # synthetic data only. No vendor DLL, vehicle, PIN operation or updater.
+      # publish. Use virtual adapters and synthetic data only. DPAPI vault
+      # tests use isolated temporary files. No vendor DLL or vehicle access.
       # The development switch is for test fixtures, never for the user ZIP.
       - name: Run CEM and J2534 x64 offline test suites
         shell: pwsh
         run: |
           $filter = @(
+            'FullyQualifiedName~CemPinStoreTests'
+            'FullyQualifiedName~CemPinVaultHardeningTests'
+            'FullyQualifiedName~CemPinWindowDeactivationSafetyContracts'
+            'FullyQualifiedName~CemPinSecretTests'
             'FullyQualifiedName~CemPartNumberFrameDecoderTests'
             'FullyQualifiedName~CemConfigurationBlockDecoderTests'
             'FullyQualifiedName~CemConfigurationIndexedReviewTests'
@@ -317,6 +321,16 @@ jobs:
           if ($total -lt 48 -or $failed -ne 0) {
             throw "Windows x64 coverage below expected floor or failed tests ($total total, $failed failed)."
           }
+          # A passing overall suite can hide a missing Development feature flag
+          # or a filter that silently omits the Windows-only vault tests.
+          $vaultResults = @($report.SelectNodes("//*[local-name()='UnitTestResult']") | Where-Object {
+            $_.GetAttribute('testName') -match '\.CemPin(StoreTests|VaultHardeningTests|WindowDeactivationSafetyContracts|SecretTests)\.'
+          })
+          $vaultPassed = @($vaultResults | Where-Object { $_.GetAttribute('outcome') -eq 'Passed' }).Count
+          if ($vaultPassed -lt 83 -or $vaultPassed -ne $vaultResults.Count) {
+            throw "Incomplete Windows x64 vault tests ($vaultPassed passed of $($vaultResults.Count))."
+          }
+          Write-Host "Windows x64 encrypted vault and confidential result tests passed: $vaultPassed"
           "Windows x64 synthetic CEM/J2534 suites: $total tests, $failed failed; physical adapter testing NOT performed." | Out-File $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
 
       # Prepare an exact-name candidate pair for later offline verification.

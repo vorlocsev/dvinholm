@@ -59,7 +59,7 @@ public sealed class UnifiedX64ProductionSmokeTests
         foreach (var type in new[]
         {
             "CanDemoFrameGenerator", "UdsOfflineSample", "UdsOfflineTextReport",
-            "ExperimentalCemPinCanProvider", "CemPinStore",
+            "ExperimentalCemPinCanProvider", "CemPinStore", "CemPinRecordSnapshot",
             "CemPinWindowsProtection"
         })
             Assert.Null(App.GetType("Dvinholm.App." + type));
@@ -217,7 +217,7 @@ public sealed class UnifiedX64ProductionSmokeTests
                 .ToHashSet(StringComparer.Ordinal);
             foreach (var forbidden in new[] { "CanDemoFrameGenerator",
                 "UdsOfflineSample", "UdsOfflineTextReport",
-                "ExperimentalCemPinCanProvider", "CemPinStore",
+                "ExperimentalCemPinCanProvider", "CemPinStore", "CemPinRecordSnapshot",
                 "CemPinWindowsProtection" })
                 Assert.DoesNotContain(forbidden, types);
             Assert.Contains("CemReadOnlyPrerequisiteReport", types);

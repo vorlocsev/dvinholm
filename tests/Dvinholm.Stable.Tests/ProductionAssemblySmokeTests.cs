@@ -34,6 +34,7 @@ public sealed class ProductionAssemblySmokeTests
     {
         Assert.Null(App.GetType("Dvinholm.App.CanDemoFrameGenerator"));
         Assert.Null(App.GetType("Dvinholm.App.CemPinStore"));
+        Assert.Null(App.GetType("Dvinholm.App.CemPinRecordSnapshot"));
         Assert.Null(App.GetType("Dvinholm.App.CemPinWindowsProtection"));
     }
 

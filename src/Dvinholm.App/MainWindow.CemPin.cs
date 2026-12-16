@@ -382,16 +382,14 @@ public sealed partial class MainWindow
                     cts.IsCancellationRequested || guard.IsCurrent != true || !result.HasPin)
                 {
                     // Cancellation may land just after Save's final lease check,
-                    // but before this WinUI continuation runs. Delete only the
-                    // UUID returned by this Save; never touch older vault entries.
+                    // but before this WinUI continuation runs. Roll back only
+                    // the ciphertext published by this Save, even if replaced.
                     // Keep the diagnostic gate until rollback has terminated.
                     if (savedEntry is not null && store is not null)
                     {
                         try
                         {
-                            var abandonedId = savedEntry.Id;
-                            var rollbackStore = store;
-                            await Task.Run(() => rollbackStore.Delete(abandonedId));
+                            await Task.Run(() => store.Delete(savedEntry));
                         }
                         catch (Exception) { /* Rollback is best effort; redact private file errors. */ }
                     }

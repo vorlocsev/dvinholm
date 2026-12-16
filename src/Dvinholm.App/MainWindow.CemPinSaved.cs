@@ -10,26 +10,26 @@ public sealed partial class MainWindow
 #if DVINHOLM_DEVELOPMENT_FEATURES
         if (_closing || !await _udsGate.WaitAsync(0)) return;
         var generation = ClearDiagnosticReadResult();
+        bool SelectionCurrent() => !Volatile.Read(ref _closing) && _udsResultLifetime.CanDisplay(generation);
         CemPinSecret? loaded = null;
-        CemPinStore? store = null;
         try
         {
             CemPinSavedButton.IsEnabled = false;
             RefreshCemPartReadAvailability();
-            store = OpenCemPinStore();
+            var store = OpenCemPinStore();
             var inventory = await Task.Run(store.List);
-            if (_closing || !_udsResultLifetime.CanDisplay(generation)) return;
+            if (!SelectionCurrent()) return;
             var selection = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch,
                 Header = CemText("Сохранённая запись", "Saved record") };
             foreach (var entry in inventory.Entries)
                 selection.Items.Add(new ComboBoxItem { Tag = entry,
                     Content = $"{entry.SavedAt.ToLocalTime():g} · CEM P/N {entry.PartNumber}" });
             var unavailableIndex = 0;
-            foreach (var recordId in inventory.UnavailableRecordIds)
+            foreach (var record in inventory.UnavailableRecords)
             {
                 unavailableIndex++;
                 selection.Items.Add(new ComboBoxItem {
-                    Tag = recordId,
+                    Tag = record,
                     Content = CemText($"Недоступная запись {unavailableIndex}",
                         $"Unavailable record {unavailableIndex}")
                 });
@@ -57,21 +57,14 @@ public sealed partial class MainWindow
                 IsSecondaryButtonEnabled = selection.SelectedIndex >= 0 };
             selection.SelectionChanged += (_, _) =>
             {
-                // Failed-decryption records have no secret to load. Their
-                // GUID is used only for explicit, separately confirmed deletion.
+                // An unreadable snapshot is eligible only for confirmed deletion.
                 var tag = (selection.SelectedItem as ComboBoxItem)?.Tag;
                 dialog.IsPrimaryButtonEnabled = tag is CemPinSavedEntry;
-                dialog.IsSecondaryButtonEnabled = tag is CemPinSavedEntry or Guid;
+                dialog.IsSecondaryButtonEnabled = tag is CemPinSavedEntry or CemPinRecordSnapshot;
             };
             var action = await dialog.ShowAsync();
-            if (_closing || !_udsResultLifetime.CanDisplay(generation) ||
+            if (!SelectionCurrent() ||
                 (selection.SelectedItem as ComboBoxItem)?.Tag is not { } selectedTag) return;
-            var selectedId = selectedTag switch {
-                CemPinSavedEntry entry => entry.Id,
-                Guid unavailableId => unavailableId,
-                _ => Guid.Empty
-            };
-            if (selectedId == Guid.Empty) return;
             if (action == ContentDialogResult.Secondary)
             {
                 // Deletion is irreversible. Never treat the main dialog's
@@ -80,12 +73,12 @@ public sealed partial class MainWindow
                 // confirmation; the selected entry is fixed before awaiting.
                 var confirm = new ContentDialog {
                     XamlRoot = RootLayout.XamlRoot, RequestedTheme = ElementTheme.Dark,
-                    Title = selectedTag is Guid
+                    Title = selectedTag is CemPinRecordSnapshot
                         ? CemText("Удалить недоступную запись?", "Delete unavailable record?")
                         : CemText("Удалить сохранённый PIN?", "Delete saved PIN record?"),
                     Content = new TextBlock {
                         TextWrapping = TextWrapping.Wrap,
-                        Text = selectedTag is Guid
+                        Text = selectedTag is CemPinRecordSnapshot
                             ? CemText(
                                 "Запись не удалось расшифровать. Это не доказывает её повреждение: " +
                                 "она может принадлежать другому пользователю Windows. " +
@@ -103,30 +96,23 @@ public sealed partial class MainWindow
                     CloseButtonText = CemText("Отмена", "Cancel"),
                     DefaultButton = ContentDialogButton.Close
                 };
-                if (await confirm.ShowAsync() != ContentDialogResult.Primary ||
-                    _closing || !_udsResultLifetime.CanDisplay(generation))
-                    return;
+                if (await confirm.ShowAsync() != ContentDialogResult.Primary || !SelectionCurrent()) return;
                 // Delete waits for the cross-process vault writer gate.
                 // Keep WinUI responsive during its bounded wait and I/O.
-                if (selectedTag is Guid)
-                {
-                    // Bind deletion to exactly the unreadable ciphertext
-                    // selected before the confirmation dialog was opened.
-                    if (!inventory.UnavailableSnapshots.TryGetValue(selectedId, out var fingerprint))
-                        return;
-                    await Task.Run(() => store.DeleteUnavailable(selectedId, fingerprint));
-                }
-                else
-                    await Task.Run(() => store.Delete(selectedId));
-                if (_closing || !_udsResultLifetime.CanDisplay(generation)) return;
+                if (selectedTag is CemPinRecordSnapshot unavailable)
+                    await Task.Run(() => store.DeleteUnavailable(unavailable, SelectionCurrent));
+                else if (selectedTag is CemPinSavedEntry saved)
+                    await Task.Run(() => store.Delete(saved, SelectionCurrent));
+                else return;
+                if (!SelectionCurrent()) return;
                 SetStatus(CemText("Сохранённая запись PIN удалена.", "Saved PIN record deleted."));
             }
             else if (action == ContentDialogResult.Primary && selectedTag is CemPinSavedEntry selected)
             {
-                loaded = await Task.Run(() => store.Load(selected.Id));
+                loaded = await Task.Run(() => store.Load(selected));
                 // Loading DPAPI material can also outlive a context edit.
                 // Dispose the newly loaded secret rather than show stale PIN.
-                if (_closing || !_udsResultLifetime.CanDisplay(generation)) return;
+                if (!SelectionCurrent()) return;
                 // A previous PIN may still be backed by a live expiry timer.
                 // Dispose and zero it before replacing the confidential view.
                 ClearCemPinMaterial();
@@ -144,9 +130,9 @@ public sealed partial class MainWindow
         }
         catch (Exception)
         {
-            if (!_closing && _udsResultLifetime.CanDisplay(generation))
-                SetStatus(CemText("Операция с хранилищем PIN не выполнена. Частные данные скрыты.",
-                    "PIN storage operation failed. Private details withheld."));
+            if (SelectionCurrent())
+                SetStatus(CemText("Не удалось выполнить операцию с хранилищем PIN. Откройте список заново.",
+                    "PIN storage operation failed. Reopen the list and try again."));
         }
         finally
         {

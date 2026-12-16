@@ -98,7 +98,7 @@ public sealed class CemPinWindowDeactivationSafetyContracts
             StringComparison.Ordinal);
         var lateLease = method.IndexOf("cts.IsCancellationRequested || guard.IsCurrent != true || !result.HasPin",
             StringComparison.Ordinal);
-        var rollback = method.IndexOf("await Task.Run(() => rollbackStore.Delete(abandonedId));",
+        var rollback = method.IndexOf("await Task.Run(() => store.Delete(savedEntry));",
             StringComparison.Ordinal);
         var publish = method.IndexOf("_cemPinResult = result;", StringComparison.Ordinal);
         var cleanup = method.IndexOf("_udsGate.Release();", StringComparison.Ordinal);
@@ -121,12 +121,12 @@ public sealed class CemPinWindowDeactivationSafetyContracts
             StringComparison.Ordinal);
         var confirm = saved.IndexOf("await confirm.ShowAsync()", branch, StringComparison.Ordinal);
         var accepted = saved.IndexOf("!= ContentDialogResult.Primary", confirm, StringComparison.Ordinal);
-        var generation = saved.IndexOf("_udsResultLifetime.CanDisplay(generation)", accepted,
+        var generation = saved.IndexOf("!SelectionCurrent()", accepted,
             StringComparison.Ordinal);
         var unavailableDelete = saved.IndexOf(
-            "await Task.Run(() => store.DeleteUnavailable(selectedId, fingerprint));",
+            "await Task.Run(() => store.DeleteUnavailable(unavailable, SelectionCurrent));",
             generation, StringComparison.Ordinal);
-        var delete = saved.IndexOf("await Task.Run(() => store.Delete(selectedId));",
+        var delete = saved.IndexOf("await Task.Run(() => store.Delete(saved, SelectionCurrent));",
             unavailableDelete, StringComparison.Ordinal);
         Assert.True(branch > 0 && confirm > branch && accepted > confirm);
         Assert.True(generation > accepted && unavailableDelete > generation);
@@ -145,19 +145,19 @@ public sealed class CemPinWindowDeactivationSafetyContracts
     public void UnavailableRecordsPermitConfirmedDeletionButNeverLoad()
     {
         var saved = Source("src/Dvinholm.App/MainWindow.CemPinSaved.cs");
-        Assert.Contains("foreach (var recordId in inventory.UnavailableRecordIds)", saved);
-        Assert.Contains("Tag = recordId", saved);
+        Assert.Contains("foreach (var record in inventory.UnavailableRecords)", saved);
+        Assert.Contains("Tag = record", saved);
         Assert.Contains("dialog.IsPrimaryButtonEnabled = tag is CemPinSavedEntry;", saved);
-        Assert.Contains("dialog.IsSecondaryButtonEnabled = tag is CemPinSavedEntry or Guid;", saved);
-        Assert.Contains("selectedTag is Guid", saved);
+        Assert.Contains("dialog.IsSecondaryButtonEnabled = tag is CemPinSavedEntry or CemPinRecordSnapshot;", saved);
+        Assert.Contains("selectedTag is CemPinRecordSnapshot", saved);
         Assert.Contains("другому пользователю Windows", saved);
         Assert.Contains("another Windows user", saved);
-        Assert.Contains("Guid unavailableId => unavailableId", saved);
-        Assert.Contains("if (selectedTag is Guid)", saved);
-        Assert.Contains("inventory.UnavailableSnapshots.TryGetValue(selectedId, out var fingerprint)", saved);
-        Assert.Contains("store.DeleteUnavailable(selectedId, fingerprint)", saved);
+        Assert.Contains("if (selectedTag is CemPinRecordSnapshot unavailable)", saved);
+        Assert.Contains("else if (selectedTag is CemPinSavedEntry saved)", saved);
+        Assert.DoesNotContain("store.Load(unavailable", saved);
+        Assert.Contains("store.DeleteUnavailable(unavailable, SelectionCurrent)", saved);
         Assert.Contains("selectedTag is CemPinSavedEntry selected", saved);
-        Assert.DoesNotContain("store.Load(selectedId)", saved);
+        Assert.DoesNotContain("store.Load(selected.Id)", saved);
         Assert.DoesNotContain("TryReveal(", saved);
         Assert.DoesNotContain("Convert.ToHexString(", saved);
     }
@@ -166,16 +166,17 @@ public sealed class CemPinWindowDeactivationSafetyContracts
     public void SavedPinLoadAndDeleteAreOffDispatcherAndRevalidateGeneration()
     {
         var saved = Source("src/Dvinholm.App/MainWindow.CemPinSaved.cs");
+        Assert.Contains("bool SelectionCurrent() => !Volatile.Read(ref _closing) && _udsResultLifetime.CanDisplay(generation);", saved);
         Assert.Contains("var inventory = await Task.Run(store.List);", saved);
-        var deletion = saved.IndexOf("await Task.Run(() => store.Delete(selectedId));",
+        var deletion = saved.IndexOf("await Task.Run(() => store.Delete(saved, SelectionCurrent));",
             StringComparison.Ordinal);
         var deleteCheck = saved.IndexOf(
-            "if (_closing || !_udsResultLifetime.CanDisplay(generation)) return;",
+            "if (!SelectionCurrent()) return;",
             deletion, StringComparison.Ordinal);
-        var loaded = saved.IndexOf("loaded = await Task.Run(() => store.Load(selected.Id));",
+        var loaded = saved.IndexOf("loaded = await Task.Run(() => store.Load(selected));",
             StringComparison.Ordinal);
         var loadCheck = saved.IndexOf(
-            "if (_closing || !_udsResultLifetime.CanDisplay(generation)) return;",
+            "if (!SelectionCurrent()) return;",
             loaded, StringComparison.Ordinal);
         var publish = saved.IndexOf("_cemPinResult = CemPinAttemptResult.Restored(loaded);",
             StringComparison.Ordinal);
@@ -183,7 +184,8 @@ public sealed class CemPinWindowDeactivationSafetyContracts
         Assert.True(loaded > deleteCheck && loadCheck > loaded && publish > loadCheck);
         Assert.Contains("loaded?.Dispose();", saved);
         Assert.Contains("_udsGate.Release();", saved);
-        Assert.DoesNotContain("store.Delete(selectedId);\n                SetStatus", saved);
+        Assert.DoesNotContain(".Delete(saved.Id", saved);
+        Assert.DoesNotContain("store.Load(selected.Id", saved);
     }
 
     [Fact]

@@ -1,5 +1,6 @@
 #if DVINHOLM_DEVELOPMENT_FEATURES
 using System.Security.Cryptography;
+using System.Text.Json;
 using System.Xml.Linq;
 
 namespace Dvinholm.App.Tests;
@@ -19,6 +20,161 @@ public sealed class CemPinStoreTests
     }
 
     [Fact]
+    public void SnapshotBindsOriginalBytesWithoutRetainingOrPrintingThem()
+    {
+        var id = Guid.NewGuid();
+        var original = new byte[] { 31, 41, 59, 26, 53, 58, 97, 93 };
+        var buffer = (byte[])original.Clone();
+        var snapshot = new CemPinRecordSnapshot(id, buffer);
+        buffer[^1] ^= 1;
+        snapshot.Verify(original);
+        var error = Assert.Throws<IOException>(() => snapshot.Verify(buffer));
+        Assert.Throws<IOException>(() => snapshot.Verify(original.AsSpan(1)));
+        var digest = SHA256.HashData(original);
+        foreach (var text in new[] { snapshot.ToString(), JsonSerializer.Serialize(snapshot), error.ToString() })
+        {
+            Assert.DoesNotContain(id.ToString("N"), text);
+            Assert.DoesNotContain(id.ToString("D"), text);
+            Assert.DoesNotContain(Convert.ToHexString(original), text);
+            Assert.DoesNotContain(Convert.ToBase64String(original), text);
+            Assert.DoesNotContain(Convert.ToHexString(digest), text);
+            Assert.DoesNotContain(Convert.ToBase64String(digest), text);
+        }
+    }
+
+    [Fact]
+    public void ReadableReplacementWithIdenticalMetadataRequiresFreshSelection()
+    {
+        using var folder = new Folder();
+        using var candidate = Result();
+        var receipt = folder.Store.Save(candidate, 30682981);
+        var selected = Assert.Single(folder.Store.List().Entries);
+        var path = folder.File(selected.Id);
+        var writtenAt = File.GetLastWriteTimeUtc(path);
+        var original = File.ReadAllBytes(path);
+        var plain = CemPinWindowsProtection.Transform(original, selected.Id, protect: false);
+        plain[^1] ^= 1; // Change only a synthetic value. The displayed fields stay identical.
+        var replacement = CemPinWindowsProtection.ProtectAndWipe(plain, selected.Id);
+        Assert.Equal(original.Length, replacement.Length);
+        File.WriteAllBytes(path, replacement);
+        File.SetLastWriteTimeUtc(path, writtenAt);
+
+        var loadError = Assert.Throws<InvalidOperationException>(() => folder.Store.Load(selected));
+        var deleteError = Assert.Throws<InvalidOperationException>(() => folder.Store.Delete(selected));
+        Assert.Throws<InvalidOperationException>(() => folder.Store.Delete(receipt)); // Late UI rollback.
+        Assert.Equal("The saved PIN record is unavailable.", loadError.Message);
+        Assert.Equal("The saved PIN record could not be deleted.", deleteError.Message);
+        Assert.Equal(replacement, File.ReadAllBytes(path));
+
+        var refreshed = Assert.Single(folder.Store.List().Entries);
+        Assert.Equal(selected.Id, refreshed.Id);
+        Assert.Equal(selected.PartNumber, refreshed.PartNumber);
+        Assert.Equal(selected.SavedAt, refreshed.SavedAt);
+        using var restored = folder.Store.Load(refreshed);
+        Assert.True(restored.IsAvailable);
+        folder.Store.Delete(refreshed);
+        Assert.False(File.Exists(path));
+    }
+
+    [Fact]
+    public void UnavailableDeletionRechecksReadabilityEvenWhenDigestMatches()
+    {
+        using var folder = new Folder();
+        using var candidate = Result();
+        var entry = folder.Store.Save(candidate, 30682981);
+        var original = File.ReadAllBytes(folder.File(entry.Id));
+        // Simulate DPAPI access being restored without changing any bytes.
+        Assert.Throws<InvalidOperationException>(() => folder.Store.DeleteUnavailable(entry.Snapshot));
+        Assert.Equal(original, File.ReadAllBytes(folder.File(entry.Id)));
+        using var restored = folder.Store.Load(entry);
+        Assert.True(restored.IsAvailable);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RevocationDuringPublicationRollsBackOnlyThePublishedBytes(bool replaced)
+    {
+        using var folder = new Folder();
+        string? published = null;
+        var replacement = new byte[] { 9, 8, 7 };
+        var store = new CemPinStore(folder.Path, (stage, encrypted) =>
+        {
+            published = folder.File(Guid.ParseExact(Path.GetFileName(stage)[..32], "N"));
+            File.WriteAllBytes(stage, encrypted);
+        });
+        var revoked = false;
+        using var candidate = CemPinAttemptResult.Accepted(
+            new CemPinSecret(Value(), CemPinResultOrigin.AdapterUnattested), () =>
+            {
+                if (!File.Exists(published)) return true;
+                if (replaced) File.WriteAllBytes(published, replacement);
+                revoked = true;
+                return false;
+            });
+
+        Assert.Throws<InvalidOperationException>(() => store.Save(candidate, 30682981));
+        Assert.True(revoked);
+        Assert.NotNull(published);
+        if (replaced) Assert.Equal(replacement, File.ReadAllBytes(published));
+        else Assert.False(File.Exists(published));
+        Assert.Empty(Directory.GetFiles(folder.Path, "*.tmp"));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void FinalGenerationCheckHoldsTheFileAndCanStillRefuseDeletion(bool unreadable)
+    {
+        using var folder = new Folder();
+        using var candidate = Result();
+        var entry = folder.Store.Save(candidate, 30682981);
+        var path = folder.File(entry.Id);
+        if (unreadable) File.WriteAllBytes(path, [1, 2, 3]);
+        var original = File.ReadAllBytes(path);
+        var inventory = folder.Store.List();
+        var checks = 0;
+        Exception? moveFailure = null;
+        bool StillCurrent()
+        {
+            if (++checks == 1) return true; // Acquire an uncontended vault gate.
+            moveFailure = Record.Exception(() => File.Move(path, path + ".moved"));
+            return false; // The window closed during the file check.
+        }
+
+        if (unreadable)
+        {
+            var selected = Assert.Single(inventory.UnavailableRecords);
+            Assert.Throws<InvalidOperationException>(() => folder.Store.DeleteUnavailable(selected, StillCurrent));
+        }
+        else
+        {
+            var selected = Assert.Single(inventory.Entries);
+            Assert.Throws<InvalidOperationException>(() => folder.Store.Delete(selected, StillCurrent));
+        }
+        Assert.Equal(2, checks);
+        Assert.True(moveFailure is IOException or UnauthorizedAccessException);
+        Assert.Equal(original, File.ReadAllBytes(path));
+        Assert.Single(Directory.GetFiles(folder.Path));
+    }
+
+    [Fact]
+    public void LongVaultPathRetainsSelectionAndDeletionSemantics()
+    {
+        using var folder = new Folder();
+        var path = Path.Combine(folder.Path, new string('a', 100), new string('b', 100));
+        var store = new CemPinStore(path);
+        using var candidate = Result();
+        var saved = store.Save(candidate, 30682981);
+        var selected = Assert.Single(store.List().Entries);
+        Assert.Equal(saved.Id, selected.Id);
+        using var restored = store.Load(selected);
+        Assert.True(restored.IsAvailable);
+        store.Delete(selected);
+        Assert.Empty(Directory.GetFiles(path));
+    }
+
+    [Fact]
     public void RealDpapiRoundTripSurvivesNewStoreInstanceWithoutPlaintextFiles()
     {
         using var folder = new Folder();
@@ -33,7 +189,7 @@ public sealed class CemPinStoreTests
         Assert.Equal(entry.Id, saved.Id);
         Assert.Equal(30682981u, saved.PartNumber);
         Assert.Equal(0, inventory.UnavailableCount);
-        using var restored = CemPinAttemptResult.Restored(folder.Store.Load(saved.Id));
+        using var restored = CemPinAttemptResult.Restored(folder.Store.Load(saved));
         Assert.True(restored.TryReveal(pin => Assert.True(pin.SequenceEqual(Value()))));
         Assert.False(restored.PhysicalAcceptanceVerified);
         Assert.Contains("not been checked", restored.PublicMessage);
@@ -119,7 +275,7 @@ public sealed class CemPinStoreTests
         Assert.Equal(previousEncrypted, File.ReadAllBytes(folder.File(previous.Id)));
         Assert.Single(folder.Store.List().Entries);
         Assert.Empty(Directory.GetFiles(folder.Path, "*.tmp"));
-        using var restored = folder.Store.Load(previous.Id);
+        using var restored = folder.Store.Load(previous);
         Assert.True(restored.IsAvailable);
     }
 
@@ -133,7 +289,7 @@ public sealed class CemPinStoreTests
             () => stillAuthorized);
         var record = folder.Store.Save(candidate, 30682981);
         Assert.Equal(record.Id, Assert.Single(folder.Store.List().Entries).Id);
-        using var restored = folder.Store.Load(record.Id);
+        using var restored = folder.Store.Load(record);
         Assert.True(restored.TryReveal(pin => Assert.True(pin.SequenceEqual(Value()))));
         stillAuthorized = false;
         Assert.False(candidate.HasPin);
@@ -334,7 +490,7 @@ public sealed class CemPinStoreTests
         try
         {
             Assert.True(firstStaging.Wait(TimeSpan.FromSeconds(5)));
-            second = Task.Run(() =>
+            second = Task.Run<Exception?>(() =>
             {
                 secondStarted.Set();
                 return Record.Exception(() => secondStore.Save(secondCandidate, 30682981));
@@ -416,7 +572,7 @@ public sealed class CemPinStoreTests
         try
         {
             Assert.True(firstStaging.Wait(TimeSpan.FromSeconds(5)));
-            blocked = Task.Run(() =>
+            blocked = Task.Run<Exception?>(() =>
             {
                 secondStarted.Set();
                 return Record.Exception(() =>
@@ -477,12 +633,12 @@ public sealed class CemPinStoreTests
         var newlySaved = folder.Store.Save(newer, 30682981);
         // Simulate the WinUI cancellation continuation after Save completed:
         // it owns the new receipt and may remove only that specific file.
-        folder.Store.Delete(newlySaved.Id);
+        folder.Store.Delete(newlySaved);
 
         Assert.False(File.Exists(folder.File(newlySaved.Id)));
         Assert.Equal(retainedBytes, File.ReadAllBytes(folder.File(retained.Id)));
         Assert.Equal(retained.Id, Assert.Single(folder.Store.List().Entries).Id);
-        using var restored = folder.Store.Load(retained.Id);
+        using var restored = folder.Store.Load(retained);
         Assert.True(restored.TryReveal(bytes => Assert.True(bytes.SequenceEqual(Value()))));
     }
 
@@ -512,7 +668,7 @@ public sealed class CemPinStoreTests
             delete = Task.Run(() =>
             {
                 deleting.Set();
-                folder.Store.Delete(oldEntry.Id);
+                folder.Store.Delete(oldEntry);
             });
             Assert.True(deleting.Wait(TimeSpan.FromSeconds(5)));
             await Task.Delay(100);
@@ -536,12 +692,13 @@ public sealed class CemPinStoreTests
         using var candidate = Result();
         var retained = folder.Store.Save(candidate, 30682981);
         var original = File.ReadAllBytes(folder.File(retained.Id));
-        var directoryId = Guid.NewGuid();
-        var disguisedDirectory = folder.File(directoryId);
+        var selected = folder.Store.Save(candidate, 30682981);
+        var disguisedDirectory = folder.File(selected.Id);
+        File.Delete(disguisedDirectory);
         Directory.CreateDirectory(disguisedDirectory);
 
         var error = Assert.Throws<InvalidOperationException>(() =>
-            folder.Store.Delete(directoryId));
+            folder.Store.Delete(selected));
         Assert.Equal("The saved PIN record could not be deleted.", error.Message);
         Assert.True(Directory.Exists(disguisedDirectory));
         Assert.Equal(original, File.ReadAllBytes(folder.File(retained.Id)));
@@ -555,14 +712,18 @@ public sealed class CemPinStoreTests
         using var candidate = Result();
         var retained = folder.Store.Save(candidate, 30682981);
         var original = File.ReadAllBytes(folder.File(retained.Id));
-        var corruptId = Guid.NewGuid();
-        File.WriteAllBytes(folder.File(corruptId), new byte[] { 0x01, 0x02 });
-        Assert.Throws<InvalidOperationException>(() => folder.Store.Load(corruptId));
-        Assert.Equal(1, folder.Store.List().UnavailableCount);
+        var damaged = folder.Store.Save(candidate, 30682981);
+        File.WriteAllBytes(folder.File(damaged.Id), new byte[] { 0x01, 0x02 });
+        Assert.Throws<InvalidOperationException>(() => folder.Store.Load(damaged));
+        Assert.Throws<InvalidOperationException>(() => folder.Store.Delete(damaged));
+        var inventory = folder.Store.List();
+        Assert.Equal(1, inventory.UnavailableCount);
+        var confirmed = Assert.Single(inventory.UnavailableRecords);
+        Assert.Equal(damaged.Id, confirmed.Id);
 
-        folder.Store.Delete(corruptId);
-        folder.Store.Delete(corruptId); // Confirm missing-record idempotence.
-        Assert.False(File.Exists(folder.File(corruptId)));
+        folder.Store.DeleteUnavailable(confirmed);
+        folder.Store.DeleteUnavailable(confirmed); // Confirm missing-record idempotence.
+        Assert.False(File.Exists(folder.File(damaged.Id)));
         Assert.Equal(original, File.ReadAllBytes(folder.File(retained.Id)));
         Assert.Equal(retained.Id, Assert.Single(folder.Store.List().Entries).Id);
         Assert.Empty(Directory.GetFiles(folder.Path, "*.tmp"));
@@ -579,17 +740,18 @@ public sealed class CemPinStoreTests
             original.Select((b, i) => i == original.Length - 1 ? (byte)(b ^ 1) : b).ToArray() })
         {
             File.WriteAllBytes(folder.File(entry.Id), damaged);
-            var error = Assert.Throws<InvalidOperationException>(() => folder.Store.Load(entry.Id));
+            var error = Assert.Throws<InvalidOperationException>(() => folder.Store.Load(entry));
             Assert.DoesNotContain(folder.Path, error.ToString());
             Assert.DoesNotContain("123456789012", error.ToString());
         }
         var renamed = Guid.NewGuid();
         File.WriteAllBytes(folder.File(renamed), original);
-        Assert.Throws<InvalidOperationException>(() => folder.Store.Load(renamed));
+        var moved = entry with { Snapshot = new CemPinRecordSnapshot(renamed, original) };
+        Assert.Throws<InvalidOperationException>(() => folder.Store.Load(moved));
     }
 
     [Fact]
-    public void UndecryptableRecordsExposeOnlyIdsForExplicitDeletion()
+    public void UndecryptableRecordsExposeOnlyOpaqueSelectionsForExplicitDeletion()
     {
         using var folder = new Folder();
         using var candidate = Result();
@@ -602,17 +764,17 @@ public sealed class CemPinStoreTests
 
         Assert.Equal(retained.Id, Assert.Single(inventory.Entries).Id);
         Assert.Equal(2, inventory.UnavailableCount);
-        Assert.Equal(unavailableId, Assert.Single(inventory.UnavailableRecordIds));
+        var unavailable = Assert.Single(inventory.UnavailableRecords);
+        Assert.Equal(unavailableId, unavailable.Id);
         Assert.DoesNotContain(folder.Path, inventory.ToString());
         Assert.True(File.Exists(folder.File(unavailableId))); // Inventory never deletes.
         Assert.Equal(original, File.ReadAllBytes(folder.File(retained.Id)));
 
         // Only the explicitly chosen GUID and inventory fingerprint can be
         // removed; a malformed name never becomes an actionable record ID.
-        Assert.True(inventory.UnavailableSnapshots.TryGetValue(unavailableId, out var fingerprint));
-        folder.Store.DeleteUnavailable(inventory.UnavailableRecordIds[0], fingerprint!);
+        folder.Store.DeleteUnavailable(unavailable);
         var after = folder.Store.List();
-        Assert.Empty(after.UnavailableRecordIds);
+        Assert.Empty(after.UnavailableRecords);
         Assert.Equal(1, after.UnavailableCount);
         Assert.Equal(retained.Id, Assert.Single(after.Entries).Id);
         Assert.Equal(original, File.ReadAllBytes(folder.File(retained.Id)));
@@ -628,14 +790,15 @@ public sealed class CemPinStoreTests
         File.WriteAllBytes(folder.File(retained.Id), new byte[] { 0x01, 0x02 });
 
         var inventory = folder.Store.List();
-        Assert.Equal(retained.Id, Assert.Single(inventory.UnavailableRecordIds));
+        var unavailable = Assert.Single(inventory.UnavailableRecords);
+        Assert.Equal(retained.Id, unavailable.Id);
         Assert.Empty(inventory.Entries);
 
         // Simulate the encrypted file being repaired after inventory was
         // opened but before the user confirms its removal.
         File.WriteAllBytes(folder.File(retained.Id), original);
         var error = Assert.Throws<InvalidOperationException>(() =>
-            folder.Store.DeleteUnavailable(retained.Id, inventory.UnavailableSnapshots[retained.Id]));
+            folder.Store.DeleteUnavailable(unavailable));
         Assert.Equal("The saved PIN record could not be deleted.", error.Message);
         Assert.Equal(original, File.ReadAllBytes(folder.File(retained.Id)));
         Assert.Equal(retained.Id, Assert.Single(folder.Store.List().Entries).Id);
@@ -651,11 +814,11 @@ public sealed class CemPinStoreTests
         var corruptId = Guid.NewGuid();
         File.WriteAllBytes(folder.File(corruptId), new byte[] { 0x01, 0x02 });
         var inventory = folder.Store.List();
-        Assert.Equal(corruptId, Assert.Single(inventory.UnavailableRecordIds));
+        var unavailable = Assert.Single(inventory.UnavailableRecords);
+        Assert.Equal(corruptId, unavailable.Id);
 
-        var fingerprint = inventory.UnavailableSnapshots[corruptId];
-        folder.Store.DeleteUnavailable(corruptId, fingerprint);
-        folder.Store.DeleteUnavailable(corruptId, fingerprint); // Missing is idempotent.
+        folder.Store.DeleteUnavailable(unavailable);
+        folder.Store.DeleteUnavailable(unavailable); // Missing is idempotent.
         Assert.False(File.Exists(folder.File(corruptId)));
         Assert.Equal(original, File.ReadAllBytes(folder.File(retained.Id)));
         Assert.Equal(retained.Id, Assert.Single(folder.Store.List().Entries).Id);
@@ -671,21 +834,24 @@ public sealed class CemPinStoreTests
         var corruptId = Guid.NewGuid();
         File.WriteAllBytes(folder.File(corruptId), new byte[] { 1, 2, 3 });
         var inventory = folder.Store.List();
-        var previousFingerprint = inventory.UnavailableSnapshots[corruptId];
+        var previous = Assert.Single(inventory.UnavailableRecords);
+        Assert.Equal(corruptId, previous.Id);
 
         // Same UUID but different unreadable ciphertext between list and
         // confirmation must refuse deletion of the new file.
         var replacement = new byte[] { 1, 2, 4 };
         File.WriteAllBytes(folder.File(corruptId), replacement);
         Assert.Throws<InvalidOperationException>(() =>
-            folder.Store.DeleteUnavailable(corruptId, previousFingerprint));
+            folder.Store.DeleteUnavailable(previous));
         Assert.Equal(replacement, File.ReadAllBytes(folder.File(corruptId)));
         Assert.Equal(original, File.ReadAllBytes(folder.File(retained.Id)));
 
         // A refreshed inventory is explicit new evidence for deletion.
         var refreshed = folder.Store.List();
-        Assert.NotEqual(previousFingerprint, refreshed.UnavailableSnapshots[corruptId]);
-        folder.Store.DeleteUnavailable(corruptId, refreshed.UnavailableSnapshots[corruptId]);
+        var current = Assert.Single(refreshed.UnavailableRecords);
+        Assert.Throws<IOException>(() => previous.Verify(replacement));
+        current.Verify(replacement);
+        folder.Store.DeleteUnavailable(current);
         Assert.False(File.Exists(folder.File(corruptId)));
         Assert.Equal(original, File.ReadAllBytes(folder.File(retained.Id)));
     }
@@ -699,8 +865,7 @@ public sealed class CemPinStoreTests
         File.WriteAllBytes(folder.File(oversizedId), new byte[8193]);
         var inventory = folder.Store.List();
         Assert.Equal(1, inventory.UnavailableCount);
-        Assert.Empty(inventory.UnavailableRecordIds);
-        Assert.Empty(inventory.UnavailableSnapshots);
+        Assert.Empty(inventory.UnavailableRecords);
         Assert.True(File.Exists(folder.File(oversizedId)));
     }
 
@@ -723,7 +888,7 @@ public sealed class CemPinStoreTests
         var inventory = folder.Store.List();
         Assert.Equal(retained.Id, Assert.Single(inventory.Entries).Id);
         Assert.Equal(1, inventory.UnavailableCount);
-        Assert.Empty(inventory.UnavailableRecordIds);
+        Assert.Empty(inventory.UnavailableRecords);
         Assert.True(File.Exists(nonCanonical));
         Assert.Equal(original, File.ReadAllBytes(folder.File(retained.Id)));
     }
@@ -739,9 +904,9 @@ public sealed class CemPinStoreTests
         var inventory = folder.Store.List();
         Assert.Empty(inventory.Entries);
         Assert.Equal(CemPinStore.MaxVisibleRecords + 1, inventory.UnavailableCount);
-        Assert.Equal(CemPinStore.MaxVisibleRecords, inventory.UnavailableRecordIds.Count);
-        Assert.Equal(inventory.UnavailableRecordIds.Count,
-            inventory.UnavailableRecordIds.Distinct().Count());
+        Assert.Equal(CemPinStore.MaxVisibleRecords, inventory.UnavailableRecords.Count);
+        Assert.Equal(inventory.UnavailableRecords.Count,
+            inventory.UnavailableRecords.Select(record => record.Id).Distinct().Count());
     }
 
     [Fact]
@@ -777,7 +942,7 @@ public sealed class CemPinStoreTests
             var error = Assert.Throws<InvalidOperationException>(() => store.Save(found, 30682981));
             Assert.DoesNotContain("SYNTHETIC-PRIVATE", error.ToString());
             Assert.Single(Directory.GetFiles(folder.Path));
-            using var pin = folder.Store.Load(existing.Id);
+            using var pin = folder.Store.Load(existing);
             Assert.True(pin.IsAvailable);
         }
     }
@@ -789,11 +954,11 @@ public sealed class CemPinStoreTests
         using var found = Result();
         var a = folder.Store.Save(found, 30682981);
         var b = folder.Store.Save(found, 30682981);
-        folder.Store.Delete(a.Id);
-        folder.Store.Delete(a.Id);
-        Assert.Throws<InvalidOperationException>(() => folder.Store.Load(a.Id));
+        folder.Store.Delete(a);
+        folder.Store.Delete(a);
+        Assert.Throws<InvalidOperationException>(() => folder.Store.Load(a));
         Assert.Equal(b.Id, Assert.Single(folder.Store.List().Entries).Id);
-        using var pin = folder.Store.Load(b.Id);
+        using var pin = folder.Store.Load(b);
         Assert.True(pin.TryReveal(bytes => Assert.True(bytes.SequenceEqual(Value()))));
     }
 
@@ -809,7 +974,7 @@ public sealed class CemPinStoreTests
         using var folder = new Folder();
         using var found = Result();
         var saved = folder.Store.Save(found, 30682981);
-        var secret = folder.Store.Load(saved.Id);
+        var secret = folder.Store.Load(saved);
         using var restored = CemPinAttemptResult.Restored(secret);
         restored.Dispose();
         Assert.False(secret.IsAvailable);

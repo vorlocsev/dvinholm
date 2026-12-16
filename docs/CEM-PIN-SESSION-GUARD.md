@@ -256,7 +256,7 @@ physical ECU validation was conducted.
 A narrow WinUI publication gap remained after moving PIN vault I/O to a
 worker: Save could commit a new encrypted .dpapi entry, then the user could
 cancel or change the ECU context before the UI resumed. The operation now
-retains the exact CemPinSavedEntry ID returned by Save. If the window closed,
+retains the encrypted record snapshot returned by Save. If the window closed,
 diagnostic result generation changed, cancellation occurred, the CEM lease
 became stale or the candidate expired before publication, the UI attempts
 to roll back exactly that new record on a worker thread, while still holding
@@ -268,8 +268,8 @@ the rollback path and protection of an existing record. No live CEM is used.
 
 The vault's path-scoped named mutex is now shared by Delete as well as Save.
 Deleting a record from another cooperating Dvinholm instance waits for the
-in-flight save's completion, and only then validates the target's path and
-removes the selected UUID record. The mutex acquisition is centralized so
+in-flight save's completion, then verifies the selected ciphertext before
+requesting deletion on the open file. The mutex acquisition is centralized so
 both operations have the same bounded 15-second fail-closed behavior, including
 abandoned-mutex recovery. The saved-PIN WinUI dialog now performs DPAPI Load
 and mutex-serialized Delete with Task.Run, without blocking the dispatcher;
@@ -296,8 +296,8 @@ separate returned-record rollback. No physical CEM was contacted.
 Deletion now distinguishes a genuinely absent record from an existing object
 that cannot safely be deleted. File.Exists is insufficient for that decision:
 it can return false on access errors or for a directory occupying a .dpapi
-record path. Delete instead requests file attributes, treats only
-FileNotFoundException and DirectoryNotFoundException as idempotent absence,
+record path. Delete checks the opened handle and treats only
+`ERROR_FILE_NOT_FOUND` and `ERROR_PATH_NOT_FOUND` as idempotent absence,
 rejects directories and reparse points, and surfaces other failures as the
 same sanitized user-facing error. Corrupt but ordinary encrypted files remain
 explicitly deletable without modifying other vault records. Offline Windows
@@ -394,78 +394,52 @@ synthetic tests cover explicit secret disposal and monotonic expiry with a
 fault-injecting ITimer that throws during Dispose. Production System timers
 remain unchanged, and no CEM/driver access was performed.
 
-Saved-record deletion now requires a second explicit confirmation in the
-Development UI. The original vault dialog's secondary action merely opens
-an RU/EN deletion confirmation with Cancel as the default; no PIN material,
-VIN or ECU identity is displayed or queried. Only a confirmed primary
-action can reach the existing Task.Run-backed, cross-process-serialized
-Delete. The window and diagnostic generation are rechecked after the
-confirmation dialog before any file I/O. Static WinUI wiring tests verify
-the confirmation ordering, the default cancellation button, no secret
-reveal within the confirmation, and the retained off-dispatcher deletion.
-No physical CEM or J2534 hardware tests were performed.
+## Selecting and deleting encrypted records in Development
 
-Saved-PIN inventory now exposes only the random GUID identifiers of unreadable
-DPAPI records whose filenames match Dvinholm's canonical record format.
-The original UnavailableCount remains comprehensive for malformed names and
-the bounded overflow marker. At most 128 candidate GUIDs are emitted; no
-PIN bytes, VIN, part number, filesystem paths or decrypted data are returned
-for unreadable records. Development's saved-record selector displays these
-as "Unavailable record N", with Load hidden disabled. The selected GUID can
-only be deleted after a second explicit confirmation. The warning explains
-that decryption failure does not prove corruption (the record might belong
-to another Windows user) and deletion is permanent. A bad filename or any
-record past the bounded scan is never offered for deletion. Both file deletion
-and valid-record loading remain off the WinUI dispatcher and require a current
-diagnostic generation after awaiting a dialog. Synthetic tests cover mixed
-readable/undecryptable/malformed records, chosen-ID-only deletion, inventory
-bounds and Development UI wiring. No real CEM hardware was accessed.
+Opening the saved-record dialog reads up to 128 local records. The dialog
+lists readable entries by save time and part number. It labels an unreadable
+entry as “Unavailable record N” and disables loading for that entry. A failed
+decryption can also mean the file belongs to another Windows user. Deleting
+either kind of record requires a second confirmation with Cancel as the
+default. The confirmation never shows the PIN, a vehicle identity or a path.
 
-A stale unavailable-record selection can no longer delete a record that
-becomes readable before the user confirms deletion. Development's UI now
-uses a separate DeleteUnavailable method for entries represented by an
-unreadable UUID, preserving ordinary Delete for user-selected readable
-records. Under the existing path-scoped writer mutex, DeleteUnavailable
-rechecks the canonical record path, rejects directories and reparse points,
-then attempts bounded DPAPI decoding and payload validation. If the record
-now parses correctly, deletion is refused with the usual sanitized error.
-Only a record that remains unreadable after this check can be removed,
-subject to the prior explicit confirmation. All decrypted temporary bytes
-are zeroed. Offline tests cover a repaired file between List and deletion,
-a still-corrupt file, idempotent absence and preservation of unrelated
-encrypted records. A hostile non-cooperating process can still race the OS
-between validation and File.Delete; this guard serializes cooperating
-Dvinholm writers, not arbitrary external processes. No physical CEM read.
+Only a nonempty GUID in exactly 32 lowercase hexadecimal characters followed
+by `.dpapi` can be selected. Reconstructing any other name could address a
+different file in a case-sensitive directory. Malformed names, locked files,
+links, empty files, files larger than 8192 bytes and the overflow marker
+contribute to `UnavailableCount` without becoming selectable.
 
-Encrypted PIN record names in the bounded inventory are now accepted for
-selection only when the entire filename exactly matches Dvinholm's lowercase
-canonical GUID-N plus ".dpapi" convention (ordinal comparison). Windows may
-enable per-directory case-sensitive filenames; simply parsing a GUID from an
-uppercase or otherwise noncanonical name and reconstructing a lowercase path
-could target a different file during a later Load/Delete. Such aliases are
-still counted in UnavailableCount, but are not loadable, not returned as
-actionable unavailable IDs, and cannot be selected for deletion in the UI.
-A synthetic Windows DPAPI test covers a noncanonical uppercase GUID alongside
-a valid protected record and checks no file is changed. The format of
-existing Dvinholm-created lowercase names remains unchanged.
+### What the selection covers
 
-Unavailable-record deletion is now also bound to the exact encrypted file
-snapshot selected in Development's inventory. For a canonical GUID filename
-whose payload fails DPAPI/format validation, List() computes a SHA-256
-fingerprint of a bounded ciphertext buffer and retains it internally.
-Unreadable records that cannot be read and fingerprinted (including files
-over 8192 bytes, locked paths and reparse points) remain counted but cannot
-be selected for deletion. The confirmation UI never shows the fingerprint.
+`List` reads each candidate once. It computes a SHA-256 digest and attempts
+DPAPI validation on the same bounded buffer. Each `CemPinRecordSnapshot`
+holds the GUID and a private digest. The UI keeps this object with the
+selection. It never prints or serializes the digest. The DPAPI format,
+current-user scope and GUID-based entropy remain unchanged.
 
-DeleteUnavailable now requires that inventory fingerprint, acquires the
-same per-vault writer mutex, re-reads the bounded encrypted bytes, rejects
-any fingerprint mismatch and repeats decryption/format validation against
-that exact snapshot. A now-readable record remains protected. Only expected
-cryptographic or payload validation failures permit deleting unchanged,
-explicitly confirmed, unreadable ciphertext. All transient ciphertext,
-digest and plaintext buffers are zeroed. Tests cover unchanged deletion,
-repaired-file refusal, a different *still unreadable* replacement, refreshed
-inventory and oversized files. The path-based File.Delete still has a narrow
-non-cooperating external file-replacement race after validation; this step
-specifically prevents stale inventory-based accidental removal, not a full
-atomic handle-bound delete guarantee. No physical CEM was tested.
+- **Load** verifies the selected ciphertext before decrypting those bytes.
+  A replacement with the same name, size, timestamp and part number still
+  requires reopening the list. A stale UI result is disposed before display.
+- **Delete** checks the snapshot under the vault writer mutex. For an
+  unavailable entry it also repeats DPAPI and payload validation. If the
+  same bytes have become readable, the deletion is refused.
+- **Rollback** uses the snapshot taken at save time. Revocation immediately
+  after publication or before the UI resumes can remove only the bytes
+  committed by the cancelled save. Cleanup remains best effort if Windows
+  refuses access.
+
+The worker opens the final path component with `FILE_FLAG_OPEN_REPARSE_POINT`
+and rejects reparse points and directories. For deletion it requests exclusive
+read and delete access. It checks the encrypted bytes, rechecks the window
+and diagnostic generation for a user action, then calls
+`SetFileInformationByHandle(FileDispositionInfo)` on the same handle. Failed
+checks close the handle without requesting deletion. Only a missing file or
+path is an idempotent success. The UI stays responsive during disk access and
+the mutex wait.
+
+The digest identifies content. A byte-for-byte identical copy is equivalent.
+Ancestor directories are checked separately and are not held open. The
+design assumes a trusted per-user vault directory. Windows tests use
+temporary directories and synthetic data, including an attempted rename
+during the final check. Interactive WinUI and physical vehicle acceptance
+remain separate. Release builds exclude the vault and its snapshot type.
