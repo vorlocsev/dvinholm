@@ -24,6 +24,16 @@ public sealed class UnifiedX64ProductionSmokeTests
     private const BindingFlags AnyStatic =
         BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
 
+    // Check both the app built for these tests and the DLL in the published
+    // ZIP against the same list, including vault metadata types.
+    private static readonly string[] DevelopmentOnlyTypes =
+    [
+        "CanDemoFrameGenerator", "UdsOfflineSample", "UdsOfflineTextReport",
+        "ExperimentalCemPinCanProvider", "CemPinSourceStage", "CemPinSourceFailure",
+        "CemPinStore", "CemPinRecordSnapshot", "CemPinSavedEntry",
+        "CemPinStoreInventory", "CemPinWindowsProtection"
+    ];
+
     private static string RepoRoot()
     {
         for (DirectoryInfo? dir = new(AppContext.BaseDirectory);
@@ -56,12 +66,7 @@ public sealed class UnifiedX64ProductionSmokeTests
     [Fact]
     public void ProductionAssemblyDoesNotContainExperimentalOrSyntheticTypes()
     {
-        foreach (var type in new[]
-        {
-            "CanDemoFrameGenerator", "UdsOfflineSample", "UdsOfflineTextReport",
-            "ExperimentalCemPinCanProvider", "CemPinStore", "CemPinRecordSnapshot",
-            "CemPinWindowsProtection"
-        })
+        foreach (var type in DevelopmentOnlyTypes)
             Assert.Null(App.GetType("Dvinholm.App." + type));
     }
 
@@ -95,9 +100,9 @@ public sealed class UnifiedX64ProductionSmokeTests
         Assert.Contains(button, card.Descendants());
         Assert.Equal("CheckCemPrerequisites_Click",
             (string?)button.Attribute("Click"));
-        Assert.False(button.Attributes().Any(attribute =>
+        Assert.DoesNotContain(button.Attributes(), attribute =>
             attribute.Name.LocalName == "IsEnabled" &&
-            attribute.Value == "False"));
+            string.Equals(attribute.Value, "False", StringComparison.OrdinalIgnoreCase));
         Assert.Contains(Named(doc, "CemPartPrerequisiteExpander"), card.Descendants());
         Assert.Contains(Named(doc, "CemIdentityEvidencePinText"),
             Named(doc, "CemPinPage").Descendants());
@@ -158,8 +163,8 @@ public sealed class UnifiedX64ProductionSmokeTests
         foreach (var name in new[] { "ConnectionPage", "CemPinPage", "CemConfigPage",
             "DtcPage", "EcuPage", "UnifiedUpdatesPage" })
             Assert.NotNull(Named(doc, name));
-        Assert.Empty(doc.Descendants().Where(node =>
-            (string?)node.Attribute(X + "Name") is "SettingsPage" or "LauncherPage"));
+        Assert.DoesNotContain(doc.Descendants(), node =>
+            (string?)node.Attribute(X + "Name") is "SettingsPage" or "LauncherPage");
     }
 
     [Fact]
@@ -173,8 +178,7 @@ public sealed class UnifiedX64ProductionSmokeTests
         var dll = zip.GetEntry("Dvinholm.dll");
         Assert.NotNull(exe);
         Assert.NotNull(dll);
-        // Actual package must contain the newly referenced, text-free
-        // northern-coast SVG plus the approved gull/gear brand icon.
+        // Check the text-free northern-coast JPEG and the gull/gear icon.
         // A passing source-level XAML test would not catch a missing asset.
         foreach (var asset in new[]
         {
@@ -215,10 +219,7 @@ public sealed class UnifiedX64ProductionSmokeTests
             var types = metadata.TypeDefinitions.Select(handle =>
                 metadata.GetString(metadata.GetTypeDefinition(handle).Name))
                 .ToHashSet(StringComparer.Ordinal);
-            foreach (var forbidden in new[] { "CanDemoFrameGenerator",
-                "UdsOfflineSample", "UdsOfflineTextReport",
-                "ExperimentalCemPinCanProvider", "CemPinStore", "CemPinRecordSnapshot",
-                "CemPinWindowsProtection" })
+            foreach (var forbidden in DevelopmentOnlyTypes)
                 Assert.DoesNotContain(forbidden, types);
             Assert.Contains("CemReadOnlyPrerequisiteReport", types);
             Assert.Contains("CemIdentityEvidenceReport", types);

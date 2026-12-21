@@ -30,11 +30,16 @@ public sealed class ProductionAssemblySmokeTests
     }
 
     [Fact]
-    public void NoSyntheticCanGeneratorType()
+    public void NoSyntheticCanGeneratorOrDevelopmentCemTypes()
     {
         Assert.Null(App.GetType("Dvinholm.App.CanDemoFrameGenerator"));
+        Assert.Null(App.GetType("Dvinholm.App.ExperimentalCemPinCanProvider"));
+        Assert.Null(App.GetType("Dvinholm.App.CemPinSourceStage"));
+        Assert.Null(App.GetType("Dvinholm.App.CemPinSourceFailure"));
         Assert.Null(App.GetType("Dvinholm.App.CemPinStore"));
         Assert.Null(App.GetType("Dvinholm.App.CemPinRecordSnapshot"));
+        Assert.Null(App.GetType("Dvinholm.App.CemPinSavedEntry"));
+        Assert.Null(App.GetType("Dvinholm.App.CemPinStoreInventory"));
         Assert.Null(App.GetType("Dvinholm.App.CemPinWindowsProtection"));
     }
 
@@ -49,6 +54,7 @@ public sealed class ProductionAssemblySmokeTests
     [Fact]
     public void NoDemoOrTestControlsHandlers()
     {
+        Assert.Null(typeof(MainWindow).GetMethod("OpenCemPinStore", PrivateStatic));
         foreach (var method in new[]
         {
             "InitializeDevelopmentControls", "AddTestProfiles_Click", "PreviewUdsSample_Click",
