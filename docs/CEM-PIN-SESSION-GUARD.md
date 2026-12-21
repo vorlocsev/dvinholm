@@ -394,6 +394,22 @@ synthetic tests cover explicit secret disposal and monotonic expiry with a
 fault-injecting ITimer that throws during Dispose. Production System timers
 remain unchanged, and no CEM/driver access was performed.
 
+### Expiry checks for live and restored results
+
+After constructor validation, the secret owns the buffer. If the first
+timestamp or expiry timer is unavailable, construction wipes that buffer
+and returns a generic error. During use, a clock exception or a negative
+elapsed time revokes access and wipes both the original and any active
+presentation copy. A later successful clock reading cannot restore them.
+
+Reading `Origin` applies the same lifetime and session checks as `HasPin`.
+Once the 30-second limit is reached, the result reports no origin even if
+the timer callback is still pending. `TryReveal` checks availability again
+after the final session check, since time can expire during that check.
+This prevents reporting success for an expired result. It cannot retract
+bytes already seen by a callback. The separate 15-second WinUI display
+limit and the encrypted file format are unchanged.
+
 ## Selecting and deleting encrypted records in Development
 
 Opening the saved-record dialog reads up to 128 local records. The dialog

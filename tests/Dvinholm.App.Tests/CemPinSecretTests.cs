@@ -2,19 +2,23 @@ using System.Text.Json;
 
 namespace Dvinholm.App.Tests;
 
-/// <summary>Eight synthetic confidential-result checks; no vehicle PIN fixture.</summary>
+/// <summary>Synthetic confidential-result checks without vehicle data.</summary>
 public sealed class CemPinSecretTests
 {
     private static byte[] Fixture() => new byte[] { 0x12, 0x34, 0x56, 0x78, 0x90, 0x12 };
     private sealed class Clock : TimeProvider
     {
         internal long Ticks;
+        internal bool RejectTimestamp;
         internal bool RejectTimer;
+        internal bool MissingTimer;
         internal bool RejectDispose;
-        public override long GetTimestamp() => Ticks;
+        public override long GetTimestamp() => RejectTimestamp
+            ? throw new InvalidOperationException("SYNTHETIC-PRIVATE-CLOCK") : Ticks;
         public override long TimestampFrequency => TimeSpan.TicksPerSecond;
         public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period) =>
             RejectTimer ? throw new InvalidOperationException("SYNTHETIC-PRIVATE-TIMER") :
+                MissingTimer ? null! :
                 RejectDispose ? new FaultyDisposeTimer() : base.CreateTimer(callback, state, dueTime, period);
     }
 
@@ -341,6 +345,94 @@ public sealed class CemPinSecretTests
         Assert.False(secret.TryReveal(_ => unexpectedReveal = true));
         Assert.False(unexpectedReveal, "Callback must never run: Expired material was revealed.");
         Assert.All(bytes, value => Assert.Equal((byte)0, value));
+    }
+
+    [Fact]
+    public void InitialClockFailureWipesTransferredBytesAndWithholdsError()
+    {
+        var owned = Fixture();
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            new CemPinSecret(owned, CemPinResultOrigin.Synthetic, clock: new Clock { RejectTimestamp = true }));
+        Assert.DoesNotContain("SYNTHETIC-PRIVATE-CLOCK", error.ToString());
+        Assert.All(owned, value => Assert.Equal((byte)0, value));
+    }
+
+    [Fact]
+    public void MissingExpiryTimerCannotLeaveUnattendedMaterial()
+    {
+        var owned = Fixture();
+        Assert.Throws<InvalidOperationException>(() =>
+            new CemPinSecret(owned, CemPinResultOrigin.Synthetic, clock: new Clock { MissingTimer = true }));
+        Assert.All(owned, value => Assert.Equal((byte)0, value));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void OriginAloneEnforcesExpiryForLiveAndRestoredResults(bool restored)
+    {
+        var clock = new Clock();
+        var owned = Fixture();
+        using var secret = new CemPinSecret(owned, CemPinResultOrigin.AdapterUnattested, clock: clock);
+        using var result = restored ? CemPinAttemptResult.Restored(secret) : CemPinAttemptResult.Accepted(secret);
+        clock.Ticks = TimeSpan.FromSeconds(30).Ticks - 1;
+        Assert.Equal(CemPinResultOrigin.AdapterUnattested, result.Origin);
+        clock.Ticks++;
+        Assert.Null(result.Origin);
+        Assert.All(owned, value => Assert.Equal((byte)0, value));
+        Assert.False(result.HasPin);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void InvalidElapsedTimePermanentlyDeniesReveal(bool throws)
+    {
+        var clock = new Clock { Ticks = 100 };
+        var owned = Fixture();
+        using var secret = new CemPinSecret(owned, CemPinResultOrigin.Synthetic, clock: clock);
+        using var result = CemPinAttemptResult.Accepted(secret);
+        clock.RejectTimestamp = throws;
+        if (!throws) clock.Ticks--;
+        var called = false;
+        Assert.False(result.TryReveal(_ => called = true));
+        Assert.False(called);
+        Assert.All(owned, value => Assert.Equal((byte)0, value));
+        clock.RejectTimestamp = false;
+        clock.Ticks = 101;
+        Assert.False(result.HasPin);
+        Assert.Null(result.Origin);
+    }
+
+    [Fact]
+    public void ClockFailureDuringAvailabilityCheckRevokesRatherThanPropagates()
+    {
+        var clock = new Clock();
+        var owned = Fixture();
+        using var secret = new CemPinSecret(owned, CemPinResultOrigin.Synthetic, clock: clock);
+        using var result = CemPinAttemptResult.Restored(secret);
+        clock.RejectTimestamp = true;
+        Assert.False(result.HasPin);
+        Assert.All(owned, value => Assert.Equal((byte)0, value));
+        Assert.Null(result.Origin);
+    }
+
+    [Fact]
+    public void ExpiryDuringFinalLeaseCheckCannotReportSuccessfulReveal()
+    {
+        var clock = new Clock();
+        var owned = Fixture();
+        using var secret = new CemPinSecret(owned, CemPinResultOrigin.Synthetic, clock: clock);
+        var called = false;
+        using var result = CemPinAttemptResult.Accepted(secret, () =>
+        {
+            if (called) clock.Ticks = TimeSpan.FromSeconds(30).Ticks;
+            return true;
+        });
+        Assert.False(result.TryReveal(_ => called = true));
+        Assert.True(called);
+        Assert.All(owned, value => Assert.Equal((byte)0, value));
+        Assert.Null(result.Origin);
     }
 
     [Fact]

@@ -40,9 +40,15 @@ internal sealed record CemPinAttemptResult(CemPinAttemptStatus Status, string Pu
         return false;
     }
 
-    internal bool HasPin => LeaseCurrent() && Volatile.Read(ref _pin)?.IsAvailable == true;
-    internal CemPinResultOrigin? Origin =>
-        LeaseCurrent() ? Volatile.Read(ref _pin)?.Origin : null;
+    private CemPinSecret? AvailablePin()
+    {
+        if (!LeaseCurrent()) return null;
+        var pin = Volatile.Read(ref _pin);
+        return pin?.IsAvailable == true ? pin : null;
+    }
+
+    internal bool HasPin => AvailablePin() is not null;
+    internal CemPinResultOrigin? Origin => AvailablePin()?.Origin;
     internal bool PhysicalAcceptanceVerified => false;
     internal bool MayWriteEcu => false;
     internal bool TryReveal(CemPinReveal reveal)
@@ -50,9 +56,9 @@ internal sealed record CemPinAttemptResult(CemPinAttemptStatus Status, string Pu
         if (!LeaseCurrent()) return false;
         var pin = Volatile.Read(ref _pin);
         if (pin?.TryReveal(reveal) != true) return false;
-        // A lease may have been revoked from another thread during the
-        // reveal callback. Report success only if it remained valid.
-        return LeaseCurrent();
+        // The lease callback itself can outlast the remaining lifetime.
+        // Recheck availability after it returns, including for restored PINs.
+        return HasPin;
     }
 
     internal static CemPinAttemptResult Accepted(

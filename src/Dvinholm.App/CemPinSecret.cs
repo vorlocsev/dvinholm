@@ -36,7 +36,6 @@ internal sealed class CemPinSecret : IDisposable
         if (lifetime <= TimeSpan.Zero || lifetime > TimeSpan.FromSeconds(30))
             throw new ArgumentOutOfRangeException(nameof(lifetime));
         _clock = clock ?? TimeProvider.System;
-        _created = _clock.GetTimestamp();
         _lifetime = lifetime;
         _bytes = ownedBytes;
         Origin = origin;
@@ -44,7 +43,11 @@ internal sealed class CemPinSecret : IDisposable
         {
             try
             {
-                _timer = _clock.CreateTimer(_ => Dispose(), null, lifetime, Timeout.InfiniteTimeSpan);
+                // Timestamp acquisition can fail after ownership has transferred.
+                // Treat it like any other failure to establish expiry.
+                _created = _clock.GetTimestamp();
+                _timer = _clock.CreateTimer(_ => Dispose(), null, lifetime, Timeout.InfiniteTimeSpan)
+                    ?? throw new InvalidOperationException();
                 if (_bytes is null) { _timer.Dispose(); _timer = null; }
             }
             catch (Exception)
@@ -106,7 +109,15 @@ internal sealed class CemPinSecret : IDisposable
 
     private void ExpireIfNeeded()
     {
-        if (_clock.GetElapsedTime(_created) >= _lifetime) Clear();
+        if (_bytes is null) return;
+        try
+        {
+            var elapsed = _clock.GetElapsedTime(_created);
+            if (elapsed >= TimeSpan.Zero && elapsed < _lifetime) return;
+        }
+        catch (Exception) { /* Do not propagate private clock errors. */ }
+        // A failed or backwards clock cannot establish remaining lifetime.
+        Clear();
     }
 
     private void Clear()

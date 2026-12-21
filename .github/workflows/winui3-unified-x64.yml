@@ -327,7 +327,7 @@ jobs:
             $_.GetAttribute('testName') -match '\.CemPin(StoreTests|VaultHardeningTests|WindowDeactivationSafetyContracts|SecretTests)\.'
           })
           $vaultPassed = @($vaultResults | Where-Object { $_.GetAttribute('outcome') -eq 'Passed' }).Count
-          if ($vaultPassed -lt 86 -or $vaultPassed -ne $vaultResults.Count) {
+          if ($vaultPassed -lt 94 -or $vaultPassed -ne $vaultResults.Count) {
             throw "Incomplete Windows x64 vault tests ($vaultPassed passed of $($vaultResults.Count))."
           }
           Write-Host "Windows x64 encrypted vault and confidential result tests passed: $vaultPassed"
