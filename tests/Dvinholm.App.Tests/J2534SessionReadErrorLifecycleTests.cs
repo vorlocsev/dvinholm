@@ -50,15 +50,18 @@ public sealed class J2534SessionReadErrorLifecycleTests
 
         Assert.True(session.Connect("virtual-adapter.dll", 500_000, out var error), error);
 
-        var disconnected = await Task.Run(() => SpinWait.SpinUntil(
-            () => !session.IsConnected,
-            TimeSpan.FromSeconds(3)));
-
-        Assert.True(disconnected, "Disconnect requested by the RX callback did not complete.");
+        // A read fault makes IsConnected false *before* the RX callback.
+        // Wait for the deferred unload, then acquire the lifecycle lock via
+        // the snapshot so DisconnectLocked's metadata cleanup has finished.
+        await adapter.DisconnectUnload.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Null(session.CaptureConnectedBusSnapshot());
+        Assert.False(session.IsConnected);
         Assert.True(adapter.ReadErrorCount >= 1);
         Assert.Equal(2, adapter.UnloadCount);
         Assert.Null(session.AdapterVersion);
         Assert.Null(session.AdapterCapabilities);
+        Assert.Null(session.ConnectedBaudRate);
+        Assert.Null(session.ConnectedExtended);
     }
 
     [Fact]
@@ -106,6 +109,9 @@ public sealed class J2534SessionReadErrorLifecycleTests
     {
         private int _readCount;
         private int _unloadCount;
+        private readonly TaskCompletionSource _disconnectUnload =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal Task DisconnectUnload => _disconnectUnload.Task;
         internal bool MalformedFirstFrame { get; init; }
 
         internal int ReadErrorCount => Volatile.Read(ref _readCount);
@@ -166,6 +172,11 @@ public sealed class J2534SessionReadErrorLifecycleTests
             return true;
         }
 
-        public void Unload() => Interlocked.Increment(ref _unloadCount);
+        public void Unload()
+        {
+            // Connect performs the first unload before opening this adapter.
+            if (Interlocked.Increment(ref _unloadCount) == 2)
+                _disconnectUnload.TrySetResult();
+        }
     }
 }
