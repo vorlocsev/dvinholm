@@ -190,26 +190,26 @@ best-effort check at filesystem boundaries, not a guarantee against a
 revocation that occurs after Save has successfully returned or a filesystem
 that refuses rollback deletion. No physical CEM or adapter tests are involved.
 
-After a crash or process termination, Save's finally block cannot remove
-its encrypted staging file. A subsequent authorized Save now performs a
-bounded, best-effort cleanup of stages older than 24 hours, limited to 256
-top-level .tmp entries and the exact <32-char GUID>.<32-char GUID>.tmp
-naming scheme. Fresh stages, unrelated files, reparse points and all final
-.dpapi records are preserved. File locks, permissions and enumeration errors
-do not prevent the new Save. The cleanup never decrypts or logs abandoned
-stage contents. Offline DPAPI tests cover a stale stage, a fresh stage,
-unrelated .tmp, and a failed write after maintenance. A crash during Save
-can still leave an encrypted temporary file until a later Save.
+After a crash, an encrypted staging file can survive until a later authorized
+save. Under the writer mutex, each save examines at most 256 top-level
+`*.tmp` entries. The writer and cleanup share the exact filename format
+`<record>.dpapi.<stage>.tmp`. Both IDs must be nonempty GUIDs written as 32
+lowercase hexadecimal digits. Dvinholm has never written the shorter
+`<record>.<stage>.tmp` form, so cleanup leaves those files alone.
 
-Vault failure-containment checks now cover file locks, obsolete malformed
-staging names, and interrupted staging that throws UnauthorizedAccessException.
-A locked old temporary file must be preserved without stopping a valid Save;
-an unrelated/malformed temporary filename is never deleted; an access-denied
-writer must not leave a partial stage or damage an existing encrypted record.
-The best-effort stale-stage cleanup now also ignores SecurityException from
-enumeration or per-file metadata access. ReadBounded explicitly zeroes its
-partially read buffer before propagating any short-read or I/O exception.
-These are synthetic Windows filesystem/DPAPI tests only.
+Cleanup opens the file exclusively, rejects reparse points and directories,
+then checks size and last-write time on the same handle used for deletion.
+Only stages older than 24 hours and at most 8192 bytes qualify, including
+empty or partial files left by an interrupted write. Cleanup never reads,
+decrypts or logs their contents. Locked files and access errors are handled
+on a best-effort basis. A later save can retry. Final `.dpapi` records and
+subdirectories stay outside this sweep.
+
+The Windows regression test holds a writer-generated stage open during
+a simulated failure, then ages the surviving file and saves again. Other
+tests cover similar filenames, fresh files, locks, the size and scan limits,
+and preservation of committed records. All use isolated synthetic data.
+On a short read or I/O error, `ReadBounded` still wipes any partial buffer.
 
 Capacity of the encrypted PIN inventory is enforced at Save as well as at
 List. Existing inventory scans intentionally stop after 128 .dpapi entries;

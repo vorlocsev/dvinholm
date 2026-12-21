@@ -16,6 +16,7 @@ public sealed class CemPinStoreTests
         internal readonly string Path = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "Dvinholm-PinStore-Tests-" + Guid.NewGuid().ToString("N"));
         internal CemPinStore Store => new(Path);
         internal string File(Guid id) => System.IO.Path.Combine(Path, id.ToString("N") + ".dpapi");
+        internal string Stage() => $"{File(Guid.NewGuid())}.{Guid.NewGuid():N}.tmp";
         public void Dispose() { if (Directory.Exists(Path)) Directory.Delete(Path, true); }
     }
 
@@ -300,17 +301,30 @@ public sealed class CemPinStoreTests
     public void NextSaveReapsOnlyOldOwnedTemporaryFiles()
     {
         using var folder = new Folder();
-        Directory.CreateDirectory(folder.Path);
-        static string StageName(string root) =>
-            System.IO.Path.Combine(root, $"{Guid.NewGuid():N}.{Guid.NewGuid():N}.tmp");
-
-        var oldDvinholmStage = StageName(folder.Path);
-        var freshDvinholmStage = StageName(folder.Path);
-        var unrelated = System.IO.Path.Combine(folder.Path, "other-program.tmp");
-        File.WriteAllBytes(oldDvinholmStage, new byte[] { 1, 2, 3 });
+        // Keep a real writer-generated stage locked across failure so that
+        // Save's finally cannot remove it. Never guess its name in this test.
+        FileStream? interrupted = null;
+        var writer = new CemPinStore(folder.Path, (path, encrypted) =>
+        {
+            interrupted = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            interrupted.Write(encrypted);
+            throw new IOException("Synthetic interruption");
+        });
+        using var first = Result();
+        try { Assert.Throws<InvalidOperationException>(() => writer.Save(first, 30682981)); }
+        finally { interrupted?.Dispose(); }
+        var oldDvinholmStage = Assert.Single(Directory.GetFiles(folder.Path));
+        Assert.EndsWith(".tmp", oldDvinholmStage, StringComparison.Ordinal);
+        Assert.True(new FileInfo(oldDvinholmStage).Length > 0);
+        var inventory = folder.Store.List();
+        Assert.Empty(inventory.Entries);
+        Assert.Equal(0, inventory.UnavailableCount);
+        var freshDvinholmStage = folder.Stage();
+        var unrelated = Path.Combine(folder.Path, "other-program.tmp");
         File.WriteAllBytes(freshDvinholmStage, new byte[] { 4, 5, 6 });
         File.WriteAllBytes(unrelated, new byte[] { 7, 8, 9 });
-        File.SetLastWriteTimeUtc(oldDvinholmStage, DateTime.UtcNow.AddDays(-3));
+        File.SetLastWriteTimeUtc(oldDvinholmStage, DateTime.UtcNow.AddHours(-25));
+        File.SetLastWriteTimeUtc(freshDvinholmStage, DateTime.UtcNow.AddHours(-23));
         File.SetLastWriteTimeUtc(unrelated, DateTime.UtcNow.AddDays(-3));
 
         using var candidate = Result();
@@ -324,12 +338,98 @@ public sealed class CemPinStoreTests
     }
 
     [Fact]
+    public void StaleLookalikesAreNeverClaimedByTheVault()
+    {
+        using var folder = new Folder();
+        Directory.CreateDirectory(folder.Path);
+        var id = Guid.NewGuid();
+        var nonce = Guid.NewGuid();
+        const string upper = "ABCDEFABCDEFABCDABCDABCDEFABCDEF";
+        string[] names =
+        [
+            $"{id:N}.{nonce:N}.tmp", // The old cleanup pattern, never emitted by Save.
+            $"{id:N}.other.{nonce:N}.tmp",
+            $"{id:N}.dpapi.{nonce:N}.extra.tmp",
+            $"{Guid.Empty:N}.dpapi.{nonce:N}.tmp",
+            $"{id:N}.dpapi.{Guid.Empty:N}.tmp",
+            $"{upper}.dpapi.{nonce:N}.tmp",
+            $"{id:N}.dpapi.{upper}.tmp",
+            $"{Guid.NewGuid():N}.DPAPI.{nonce:N}.tmp",
+            $"{id:N}.dpapi.{Guid.NewGuid():N}.TMP",
+            $"{id:N}.dpapi.{nonce:D}.tmp",
+            $"{id:N}.dpapi.{new string('x', 32)}.tmp"
+        ];
+        var paths = names.Select(name => Path.Combine(folder.Path, name)).ToArray();
+        foreach (var path in paths)
+        {
+            File.WriteAllBytes(path, [9, 8, 7]);
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-3));
+        }
+
+        using var candidate = Result();
+        var saved = folder.Store.Save(candidate, 30682981);
+        Assert.All(paths, path => Assert.Equal(new byte[] { 9, 8, 7 }, File.ReadAllBytes(path)));
+        Assert.Equal(saved.Id, Assert.Single(folder.Store.List().Entries).Id);
+    }
+
+    [Fact]
+    public void CleanupLeavesFinalRecordsNestedFilesAndOversizedFilesAlone()
+    {
+        using var folder = new Folder();
+        using var original = Result();
+        var existing = folder.Store.Save(original, 30682981);
+        var record = folder.File(existing.Id);
+        var before = File.ReadAllBytes(record);
+        var nested = Directory.CreateDirectory(folder.Stage());
+        var child = Path.Combine(nested.FullName, Path.GetFileName(folder.Stage()));
+        var atLimit = folder.Stage();
+        var oversized = folder.Stage();
+        var empty = folder.Stage();
+        File.WriteAllBytes(child, [1]);
+        File.WriteAllBytes(atLimit, new byte[8192]);
+        File.WriteAllBytes(oversized, new byte[8193]);
+        File.WriteAllBytes(empty, []);
+        foreach (var path in new[] { record, child, atLimit, oversized, empty })
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-3));
+
+        using var next = Result();
+        folder.Store.Save(next, 30682981);
+        Assert.False(File.Exists(empty)); // An interrupted write may have written zero bytes.
+        Assert.False(File.Exists(atLimit));
+        Assert.Equal(new byte[] { 1 }, File.ReadAllBytes(child));
+        Assert.Equal(8193, new FileInfo(oversized).Length);
+        Assert.Equal(before, File.ReadAllBytes(record));
+        using var restored = folder.Store.Load(existing);
+        Assert.True(restored.IsAvailable);
+    }
+
+    [Fact]
+    public void OneSaveCleansAtMost256AbandonedStages()
+    {
+        using var folder = new Folder();
+        Directory.CreateDirectory(folder.Path);
+        for (var i = 0; i < 257; i++)
+        {
+            var path = folder.Stage();
+            File.WriteAllBytes(path, [1]);
+            File.SetLastWriteTimeUtc(path, DateTime.UtcNow.AddDays(-3));
+        }
+
+        using var first = Result();
+        folder.Store.Save(first, 30682981);
+        Assert.Single(Directory.GetFiles(folder.Path, "*.tmp"));
+        using var second = Result();
+        folder.Store.Save(second, 30682981);
+        Assert.Empty(Directory.GetFiles(folder.Path, "*.tmp"));
+        Assert.Equal(2, folder.Store.List().Entries.Count);
+    }
+
+    [Fact]
     public void FailedStageStillCleansCurrentTemporaryFileAfterStaleRecovery()
     {
         using var folder = new Folder();
         Directory.CreateDirectory(folder.Path);
-        var stale = System.IO.Path.Combine(folder.Path,
-            $"{Guid.NewGuid():N}.{Guid.NewGuid():N}.tmp");
+        var stale = folder.Stage();
         File.WriteAllBytes(stale, new byte[] { 1 });
         File.SetLastWriteTimeUtc(stale, DateTime.UtcNow.AddDays(-3));
         using var candidate = Result();
@@ -351,8 +451,7 @@ public sealed class CemPinStoreTests
     {
         using var folder = new Folder();
         Directory.CreateDirectory(folder.Path);
-        var lockedStage = System.IO.Path.Combine(folder.Path,
-            $"{Guid.NewGuid():N}.{Guid.NewGuid():N}.tmp");
+        var lockedStage = folder.Stage();
         File.WriteAllBytes(lockedStage, new byte[] { 1, 2, 3, 4 });
         File.SetLastWriteTimeUtc(lockedStage, DateTime.UtcNow.AddDays(-3));
 
@@ -364,6 +463,9 @@ public sealed class CemPinStoreTests
             Assert.Equal(saved.Id, Assert.Single(folder.Store.List().Entries).Id);
         }
         Assert.Equal(new byte[] { 1, 2, 3, 4 }, File.ReadAllBytes(lockedStage));
+        using var next = Result();
+        folder.Store.Save(next, 30682981);
+        Assert.False(File.Exists(lockedStage));
     }
 
     [Fact]

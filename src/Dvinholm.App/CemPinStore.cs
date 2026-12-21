@@ -173,7 +173,7 @@ internal sealed class CemPinStore
             // records. Do not silently save more entries than the UI can
             // enumerate, including malformed/undecryptable .dpapi files.
             EnsureRecordCapacity();
-            temporary = FilePath(id) + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            temporary = Path.Combine(_directory, StageName(id, Guid.NewGuid()));
             _stage(temporary, encrypted);
             // Staging may take time or invoke an injected writer in tests.
             // A revoked in-memory candidate or cancelled caller must not
@@ -244,7 +244,7 @@ internal sealed class CemPinStore
                 }
                 var filename = Path.GetFileName(path);
                 if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out var id) ||
-                    id == Guid.Empty || !string.Equals(filename, id.ToString("N") + ".dpapi", StringComparison.Ordinal))
+                    id == Guid.Empty || !string.Equals(filename, RecordName(id), StringComparison.Ordinal))
                 {
                     // Only a byte-for-byte canonical lowercase filename may
                     // be turned into a selectable GUID. On case-sensitive
@@ -377,33 +377,40 @@ internal sealed class CemPinStore
         }
     }
 
+    private static string RecordName(Guid id) => $"{id:N}.dpapi";
+    private string FilePath(Guid id) => Path.Combine(_directory, RecordName(id));
+    private static string StageName(Guid id, Guid nonce) => $"{RecordName(id)}.{nonce:N}.tmp";
+
+    // Round-trip through the writer's exact spelling. Two GUIDs alone do
+    // not identify a Dvinholm stage, and Guid.TryParseExact accepts capitals.
+    private static bool IsStageName(string name) =>
+        name.Split('.') is [var record, _, var stage, _] &&
+        Guid.TryParseExact(record, "N", out var id) && id != Guid.Empty &&
+        Guid.TryParseExact(stage, "N", out var nonce) && nonce != Guid.Empty &&
+        string.Equals(name, StageName(id, nonce), StringComparison.Ordinal);
+
     private void CleanupStaleTemporaryStages()
     {
-        // Every Save uses <record GUID N>.<stage GUID N>.tmp, and files are
-        // expected to live only for the duration of that single Save. Do not
-        // delete fresh stages from another process, arbitrary names, links or
-        // final .dpapi records. This maintenance must not block a new save.
+        // A crash can leave an empty or partially written encrypted stage.
+        // Cleanup is bounded, best effort and never needs to decrypt it.
         try
         {
             var olderThan = DateTime.UtcNow - TimeSpan.FromDays(1);
-            var inspected = 0;
             foreach (var path in Directory.EnumerateFiles(
-                _directory, "*.tmp", SearchOption.TopDirectoryOnly))
+                _directory, "*.tmp", SearchOption.TopDirectoryOnly).Take(256))
             {
-                if (++inspected > 256) break; // Bound disk work in a hostile vault.
-                var name = Path.GetFileName(path);
-                if (name.Length != 69 || name[32] != '.' ||
-                    !name.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) ||
-                    !Guid.TryParseExact(name.AsSpan(0, 32), "N", out _) ||
-                    !Guid.TryParseExact(name.AsSpan(33, 32), "N", out _))
-                    continue;
+                if (!IsStageName(Path.GetFileName(path))) continue;
 
                 try
                 {
-                    if ((File.GetAttributes(path) & FileAttributes.ReparsePoint) != 0 ||
-                        File.GetLastWriteTimeUtc(path) > olderThan)
+                    // Inspect and delete the same exclusive, non-link handle.
+                    // A fresh replacement must never inherit an old timestamp
+                    // check performed on a different file at this path.
+                    using var file = OpenRecord(path, forDeletion: true);
+                    if (file is null || file.Length > MaxProtectedBytes ||
+                        File.GetLastWriteTimeUtc(file.SafeFileHandle) >= olderThan)
                         continue;
-                    File.Delete(path);
+                    MarkForDeletion(file.SafeFileHandle);
                 }
                 catch (IOException) { /* An active or locked file is left alone. */ }
                 catch (UnauthorizedAccessException) { }
@@ -414,8 +421,6 @@ internal sealed class CemPinStore
         catch (UnauthorizedAccessException) { }
         catch (System.Security.SecurityException) { }
     }
-
-    private string FilePath(Guid id) => Path.Combine(_directory, id.ToString("N") + ".dpapi");
 
     private void RejectLinkedAncestors()
     {
