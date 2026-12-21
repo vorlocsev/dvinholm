@@ -60,11 +60,15 @@ public sealed class CemPinWindowDeactivationSafetyContracts
         Assert.True(start > 0 && end > start);
         var method = pin[start..end];
         foreach (var required in new[] {
-            "_cemPinViewTimer?.Stop();", "_cemPinShownAt = 0;",
+            "_cemPinViewTimer = null;", "_cemPinShownAt = 0;",
             "_cemPinResult?.Dispose();", "_cemPinResult = null;",
             "_cemPinResultGuard?.Dispose();", "_cemPinLoadedFromStore = false;",
             "CemPinResultText.Text = CemText(", "CemPinRevealButton.IsEnabled = false;"
         }) Assert.Contains(required, method);
+        var stop = method.IndexOf("timer.Stop();", StringComparison.Ordinal);
+        Assert.True(stop > method.IndexOf("_cemPinResult?.Dispose();", StringComparison.Ordinal));
+        Assert.True(stop > method.IndexOf("CemPinResultText.Text =", StringComparison.Ordinal));
+        Assert.Contains("timer.Tick -= CemPinViewTimer_Tick;", method);
         Assert.DoesNotContain("Convert.ToHexString(", method);
     }
 
@@ -186,6 +190,55 @@ public sealed class CemPinWindowDeactivationSafetyContracts
         Assert.Contains("_udsGate.Release();", saved);
         Assert.DoesNotContain(".Delete(saved.Id", saved);
         Assert.DoesNotContain("store.Load(selected.Id", saved);
+    }
+
+    [Fact]
+    public void OnlyARunningRepeatedTimerCanEnableReveal()
+    {
+        var pin = Source("src/Dvinholm.App/MainWindow.CemPin.cs");
+        var start = pin.IndexOf("private bool TryEnableCemPinReveal()", StringComparison.Ordinal);
+        var end = pin.IndexOf("#endif", start, StringComparison.Ordinal);
+        var arm = pin[start..end];
+        var run = arm.IndexOf("timer.Start();", StringComparison.Ordinal);
+        var check = arm.IndexOf("if (CanKeepCemPinResult())", StringComparison.Ordinal);
+        var enable = arm.IndexOf("CemPinRevealButton.IsEnabled = true;", StringComparison.Ordinal);
+        Assert.Contains("timer.IsRepeating = true;", arm);
+        Assert.Contains("timer.Tick += CemPinViewTimer_Tick;", arm);
+        Assert.Contains("_cemPinViewTimer is { IsRunning: true, IsRepeating: true }", pin);
+        Assert.True(run > 0 && check > run && enable > check);
+        Assert.Contains("ClearCemPinMaterial();", arm[enable..]);
+    }
+
+    [Theory]
+    [InlineData("MainWindow.CemPin.cs", "_cemPinResultGuard = guard;")]
+    [InlineData("MainWindow.CemPinSaved.cs", "_cemPinLoadedFromStore = true;")]
+    public void LiveAndStoredResultsWithholdSuccessWhenTimerSetupFails(string file, string owner)
+    {
+        var source = Source("src/Dvinholm.App/" + file);
+        var publish = source.IndexOf(owner, StringComparison.Ordinal);
+        Assert.True(publish > 0);
+        var arm = source.IndexOf("if (!TryEnableCemPinReveal())", publish, StringComparison.Ordinal);
+        var hidden = source.IndexOf("CemPinResultText.Text = CemText(", publish, StringComparison.Ordinal);
+        Assert.True(arm > publish && hidden > arm);
+        Assert.Contains("return;", source[arm..hidden]);
+        Assert.DoesNotContain("CemPinRevealButton.IsEnabled = true;", source[publish..]);
+    }
+
+    [Fact]
+    public void RevealPublishesToActiveWindowOnlyAfterFinalValidationAndWipesBuffer()
+    {
+        var pin = Source("src/Dvinholm.App/MainWindow.CemPin.cs");
+        var start = pin.IndexOf("private void RevealCemPin_Click(", StringComparison.Ordinal);
+        var method = pin[start..pin.IndexOf("#endif", start, StringComparison.Ordinal)];
+        var format = method.IndexOf("result.TryReveal(", StringComparison.Ordinal);
+        var check = method.IndexOf("if (!accepted", StringComparison.Ordinal);
+        var publish = method.IndexOf("CemPinResultText.Text =", StringComparison.Ordinal);
+        Assert.True(format > 0 && check > format && publish > check);
+        Assert.Contains("if (!_cemPinWindowActive) return;", method[..format]);
+        Assert.Contains("!_cemPinWindowActive", method[check..publish]);
+        Assert.Contains("!CanKeepCemPinResult()", method[check..publish]);
+        Assert.Contains("finally { CryptographicOperations.ZeroMemory(", method[publish..]);
+        Assert.DoesNotContain("Convert.ToHexString(", method);
     }
 
     [Fact]

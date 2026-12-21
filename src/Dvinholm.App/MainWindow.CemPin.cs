@@ -1,5 +1,8 @@
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 
@@ -9,6 +12,7 @@ public sealed partial class MainWindow
 {
 #if DVINHOLM_DEVELOPMENT_FEATURES
     private bool _cemPinLoadedFromStore;
+    private bool _cemPinWindowActive;
     private static CemPinStore OpenCemPinStore() => new(Path.Combine(DvinholmUserDataDirectory.Current, "cem-pin-vault"));
 #endif
     private bool _cemPartPrerequisitesInspected;
@@ -211,18 +215,36 @@ public sealed partial class MainWindow
     private void RevealCemPin_Click(object sender, RoutedEventArgs e)
     {
 #if DVINHOLM_DEVELOPMENT_FEATURES
-        if ((!_cemPinLoadedFromStore && _cemPinResultGuard?.IsCurrent != true) || _cemPinShownAt != 0)
+        if (!_cemPinWindowActive) return;
+        if (_cemPinShownAt != 0 || !CanKeepCemPinResult() || _cemPinResult is not { } result ||
+            result.Origin is not { } origin)
         { ClearCemPinMaterial(); return; }
-        if (_cemPinResult?.TryReveal(bytes => CemPinResultText.Text =
-            (_cemPinResult.Origin == CemPinResultOrigin.Synthetic ? "SYNTHETIC: " :
-                _cemPinLoadedFromStore ? CemText("Сохранённый PIN: ", "Saved PIN: ") : "PIN: ") +
-            Convert.ToHexString(bytes)) == true)
+
+        // TryReveal can still fail after its callback. Keep the text out of
+        // XAML (and accessibility events) until the final lease check passes.
+        var prefix = origin == CemPinResultOrigin.Synthetic ? "SYNTHETIC: " :
+            _cemPinLoadedFromStore ? CemText("Сохранённый PIN: ", "Saved PIN: ") : "PIN: ";
+        // Format into a wipeable buffer. Only an accepted presentation
+        // needs the immutable string required by TextBlock.
+        var text = new char[prefix.Length + CemPinSecret.PackedLength * 2];
+        try
         {
+            prefix.AsSpan().CopyTo(text);
+            var formatted = false;
+            var accepted = result.TryReveal(bytes =>
+                formatted = Convert.TryToHexString(bytes, text.AsSpan(prefix.Length), out var written) &&
+                    written == text.Length - prefix.Length);
+            if (!ReferenceEquals(result, _cemPinResult)) return;
+            if (!accepted || !formatted || !_cemPinWindowActive || !CanKeepCemPinResult())
+            { ClearCemPinMaterial(); return; }
+
             _cemPinShownAt = Stopwatch.GetTimestamp();
+            CemPinResultText.Text = new string(text);
             CemPinRevealButton.IsEnabled = false;
             RefreshCemPinProgress();
         }
-        else ClearCemPinMaterial();
+        catch (Exception) { ClearCemPinMaterial(); }
+        finally { CryptographicOperations.ZeroMemory(MemoryMarshal.AsBytes(text.AsSpan())); }
 #endif
     }
 
@@ -243,6 +265,7 @@ public sealed partial class MainWindow
     /// </summary>
     private void OnCemPinWindowActivationChanged(bool windowDeactivated)
     {
+        _cemPinWindowActive = !windowDeactivated;
         if (!windowDeactivated || _cemPinShownAt == 0)
             return;
         ClearCemPinMaterial();
@@ -250,7 +273,7 @@ public sealed partial class MainWindow
 
     private void ClearCemPinMaterial()
     {
-        _cemPinViewTimer?.Stop();
+        var timer = _cemPinViewTimer;
         _cemPinViewTimer = null;
         _cemPinShownAt = 0;
         _cemPinLoadedFromStore = false;
@@ -261,6 +284,15 @@ public sealed partial class MainWindow
         if (CemPinResultText is not null)
             CemPinResultText.Text = CemText("Нет результата PIN.", "No PIN result.");
         if (CemPinRevealButton is not null) CemPinRevealButton.IsEnabled = false;
+        // A dispatcher shutting down can reject either operation. The
+        // secret and visible text have already been cleared at this point.
+        if (timer is not null)
+        {
+            try { timer.Tick -= CemPinViewTimer_Tick; }
+            catch (Exception) { }
+            try { timer.Stop(); }
+            catch (Exception) { }
+        }
         RefreshCemPinProgress();
     }
 
@@ -278,18 +310,46 @@ public sealed partial class MainWindow
             count <= CemPinCandidateRange.SearchSpaceSize - first;
     }
 
-    private void StartCemPinExpiry()
+    private bool CanKeepCemPinResult()
     {
-        var timer = DispatcherQueue.CreateTimer();
-        timer.Interval = TimeSpan.FromMilliseconds(200);
-        timer.Tick += (_, _) =>
+        try
         {
-            if (_closing || _cemPinResult?.HasPin != true || (!_cemPinLoadedFromStore && _cemPinResultGuard?.IsCurrent != true) ||
-                (_cemPinShownAt != 0 && Stopwatch.GetElapsedTime(_cemPinShownAt) >= TimeSpan.FromSeconds(15)))
-                ClearCemPinMaterial();
-        };
-        _cemPinViewTimer = timer;
-        timer.Start();
+            return !_closing && _cemPinViewTimer is { IsRunning: true, IsRepeating: true } &&
+                (_cemPinLoadedFromStore || _cemPinResultGuard?.IsCurrent == true) &&
+                _cemPinResult?.HasPin == true;
+        }
+        catch (Exception) { return false; }
+    }
+
+    private void CemPinViewTimer_Tick(DispatcherQueueTimer sender, object args)
+    {
+        // Even a queued tick from a previous timer can only evaluate
+        // the current result against its own clock and session.
+        if (_cemPinViewTimer is null) return;
+        if (!CanKeepCemPinResult() || (_cemPinShownAt != 0 &&
+            (!_cemPinWindowActive || Stopwatch.GetElapsedTime(_cemPinShownAt) >= TimeSpan.FromSeconds(15))))
+            ClearCemPinMaterial();
+    }
+
+    private bool TryEnableCemPinReveal()
+    {
+        try
+        {
+            var timer = DispatcherQueue.CreateTimer();
+            timer.Interval = TimeSpan.FromMilliseconds(200);
+            timer.IsRepeating = true;
+            timer.Tick += CemPinViewTimer_Tick;
+            _cemPinViewTimer = timer;
+            timer.Start();
+            if (CanKeepCemPinResult())
+            {
+                CemPinRevealButton.IsEnabled = true;
+                return true;
+            }
+        }
+        catch (Exception) { /* Timer or control unavailable. Withhold the result. */ }
+        ClearCemPinMaterial();
+        return false;
     }
 #endif
 
@@ -406,10 +466,17 @@ public sealed partial class MainWindow
                 result = null;
                 _cemPinResultGuard = guard;
                 guard = null;
+                if (!TryEnableCemPinReveal())
+                {
+                    if (!_closing) SetStatus(saved
+                        ? CemText("Запись зашифрована и сохранена. Временный показ недоступен.",
+                            "Encrypted record saved. Temporary reveal is unavailable.")
+                        : CemText("Запись не сохранена. Временный показ недоступен.",
+                            "Record not saved. Temporary reveal is unavailable."));
+                    return;
+                }
                 CemPinResultText.Text = CemText("Кандидат принят дважды адаптером. PIN скрыт. Физическое происхождение не подтверждено.",
                     "Candidate accepted twice by the adapter. PIN hidden. Physical provenance is unverified.");
-                CemPinRevealButton.IsEnabled = true;
-                StartCemPinExpiry();
                 RefreshCemPinProgress();
                 SetStatus(saved
                     ? CemText("Непроверенный кандидат PIN CEM сохранён в зашифрованном хранилище Windows.", "Unverified CEM PIN candidate saved with Windows user encryption.")

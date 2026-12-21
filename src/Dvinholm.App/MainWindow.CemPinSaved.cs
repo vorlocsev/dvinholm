@@ -119,10 +119,15 @@ public sealed partial class MainWindow
                 _cemPinResult = CemPinAttemptResult.Restored(loaded);
                 loaded = null;
                 _cemPinLoadedFromStore = true;
+                if (!TryEnableCemPinReveal())
+                {
+                    if (SelectionCurrent())
+                        SetStatus(CemText("Временный показ недоступен. Сохранённая запись не изменена.",
+                            "Temporary reveal is unavailable. The saved record is unchanged."));
+                    return;
+                }
                 CemPinResultText.Text = CemText("Сохранённый PIN скрыт. Текущий автомобиль не проверен.",
                     "Saved PIN hidden. The current vehicle has not been checked.");
-                CemPinRevealButton.IsEnabled = true;
-                StartCemPinExpiry();
                 RefreshCemPinProgress();
                 SetStatus(CemText("Сохранённый PIN загружен скрытым; запросов к CEM не отправлено.",
                     "Saved PIN loaded hidden; no CEM requests sent."));

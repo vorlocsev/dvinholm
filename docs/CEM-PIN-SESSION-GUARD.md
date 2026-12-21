@@ -410,6 +410,30 @@ This prevents reporting success for an expired result. It cannot retract
 bytes already seen by a callback. The separate 15-second WinUI display
 limit and the encrypted file format are unchanged.
 
+### Temporary display in Development
+
+The window starts a repeating dispatcher timer before it enables Reveal for
+either a live result or a saved record. If the timer fails to start or its
+state cannot be read, the window discards the in-memory result. This does
+not delete a saved record. An inactive window ignores reveal requests.
+Switching away while a PIN is visible clears it. An unopened result stays
+hidden and remains subject to its original expiry.
+
+The reveal callback formats into a temporary character buffer. Only after
+the callback returns successfully and the window rechecks the session,
+timer and active window does it create a string for the text block. The
+temporary buffer is wiped on every exit. The window clears the secret and
+visible text before attempting timer cleanup, so failure to stop the timer
+cannot keep the old result visible.
+
+The view checks elapsed time every 200 ms and clears the text on the first
+dispatched check at or after 15 seconds, or earlier on revocation. A blocked
+UI thread can delay that check. The application cannot guarantee erasure of
+an immutable string already handed to XAML. Synthetic session tests cover
+cancellation, changed context, disconnect and receive failure. Source checks
+cover WinUI wiring. Interactive focus changes and timing on Windows still
+require separate verification.
+
 ## Selecting and deleting encrypted records in Development
 
 Opening the saved-record dialog reads up to 128 local records. The dialog

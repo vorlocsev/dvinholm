@@ -436,6 +436,79 @@ public sealed class CemPinSecretTests
     }
 
     [Fact]
+    public void CancellationDuringPresentationDeniesPublicationAndWipesSecret()
+    {
+        var owned = Fixture();
+        using var cancellation = new CancellationTokenSource();
+        using var secret = new CemPinSecret(owned, CemPinResultOrigin.Synthetic);
+        using var result = CemPinAttemptResult.Accepted(secret, () => !cancellation.IsCancellationRequested);
+        var accepted = result.TryReveal(_ => cancellation.Cancel());
+        Assert.True(cancellation.IsCancellationRequested);
+        Assert.False(accepted);
+        Assert.All(owned, value => Assert.Equal((byte)0, value));
+        Assert.Null(result.Origin);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SessionChangeDuringPresentationRevokesResultWithoutSendingFrames(bool disconnect)
+    {
+        using var adapter = new VirtualJ2534Adapter(_ => []);
+        using var session = new J2534Session(adapter);
+        Assert.True(session.Connect("synthetic.dll", 500_000, out _));
+        var context = new object();
+        using var guard = CemPinSessionGuard.Capture(session, context, () => context, ownerConsent: true);
+        var owned = Fixture();
+        using var secret = new CemPinSecret(owned, CemPinResultOrigin.Synthetic);
+        using var result = CemPinAttemptResult.Accepted(secret, () => guard.IsCurrent);
+        var changed = false;
+        var accepted = result.TryReveal(_ =>
+        {
+            if (disconnect) session.Disconnect();
+            else context = new object();
+            changed = true;
+        });
+        Assert.True(changed);
+        Assert.False(accepted);
+        Assert.False(guard.IsCurrent);
+        Assert.All(owned, value => Assert.Equal((byte)0, value));
+        Assert.False(result.HasPin);
+        Assert.Null(result.Origin);
+        Assert.Equal(0, adapter.TransmittedFrames);
+    }
+
+    [Fact]
+    public async Task ReceiveFaultRevokesHiddenResultOnNextCheckEvenAfterReconnect()
+    {
+        using var adapter = new VirtualJ2534Adapter(_ => []);
+        using var session = new J2534Session(adapter);
+        Assert.True(session.Connect("synthetic.dll", 500_000, out _));
+        var context = new object();
+        using var guard = CemPinSessionGuard.Capture(session, context, () => context, ownerConsent: true);
+        var owned = Fixture();
+        using var secret = new CemPinSecret(owned, CemPinResultOrigin.Synthetic);
+        using var result = CemPinAttemptResult.Accepted(secret, () => guard.IsCurrent);
+        Assert.True(result.HasPin);
+
+        var faulted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        session.ReadErrorEpoch += _ => faulted.TrySetResult();
+        adapter.FailReads = true;
+        await faulted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(session.IsConnected);
+        session.Disconnect();
+        adapter.FailReads = false;
+        Assert.True(session.Connect("synthetic.dll", 500_000, out _));
+
+        Assert.Null(result.Origin);
+        Assert.All(owned, value => Assert.Equal((byte)0, value));
+        var revealed = false;
+        Assert.False(result.TryReveal(_ => revealed = true));
+        Assert.False(revealed);
+        Assert.Equal(0, adapter.TransmittedFrames);
+    }
+
+    [Fact]
     public void InvalidShapeOriginAndLifetimeCannotCreateResultMaterial()
     {
         Assert.Throws<ArgumentException>(() => new CemPinSecret(new byte[5], CemPinResultOrigin.Synthetic));

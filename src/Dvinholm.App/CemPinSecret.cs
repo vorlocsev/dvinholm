@@ -8,6 +8,7 @@ internal delegate void CemPinReveal(ReadOnlySpan<byte> bytes);
 /// <summary>Owns six sensitive bytes. No public payload property or serialization.</summary>
 internal sealed class CemPinSecret : IDisposable
 {
+    internal const int PackedLength = 6;
     private readonly object _gate = new();
     private readonly TimeProvider _clock;
     private readonly long _created;
@@ -29,7 +30,7 @@ internal sealed class CemPinSecret : IDisposable
         TimeSpan lifetime = default, TimeProvider? clock = null)
     {
         ArgumentNullException.ThrowIfNull(ownedBytes);
-        if (ownedBytes.Length != 6 || ownedBytes.Any(b => (b >> 4) > 9 || (b & 15) > 9))
+        if (ownedBytes.Length != PackedLength || ownedBytes.Any(b => (b >> 4) > 9 || (b & 15) > 9))
             throw new ArgumentException("Six packed-decimal bytes are required.", nameof(ownedBytes));
         if (!Enum.IsDefined(origin)) throw new ArgumentOutOfRangeException(nameof(origin));
         if (lifetime == default) lifetime = TimeSpan.FromSeconds(30);
