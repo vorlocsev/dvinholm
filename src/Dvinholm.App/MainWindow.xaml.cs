@@ -25,6 +25,7 @@ public sealed partial class MainWindow : Window
     private bool _connected;
     // Prevent a locale toggle during disconnect from restoring stale driver metadata.
     private bool _adapterMetadataConnected;
+    private J2534ConnectionPresentation.ConnectionFailureKind? _adapterConnectionFailure;
 #if DVINHOLM_DEVELOPMENT_FEATURES
     private DispatcherQueueTimer? _demoTimer;
     private uint _demoTick;
@@ -2394,7 +2395,9 @@ public sealed partial class MainWindow : Window
         AdapterMetadataText.Text = _adapterMetadataConnected && _connected && _session.IsConnected
             ? J2534ConnectionPresentation.LocalDetails(
                 _session.AdapterVersion, _session.AdapterCapabilities, _unifiedEnglish)
-            : J2534ConnectionPresentation.DisconnectedDetailsForLanguage(_unifiedEnglish);
+            : _adapterConnectionFailure is { } failure
+                ? J2534ConnectionPresentation.LocalConnectionFailure(failure, _unifiedEnglish)
+                : J2534ConnectionPresentation.DisconnectedDetailsForLanguage(_unifiedEnglish);
         RefreshJ2534RegistrationHint();
     }
 
@@ -3454,6 +3457,7 @@ public sealed partial class MainWindow : Window
             // Invalidate local vendor metadata before awaiting monitor teardown:
             // a RU/EN toggle during that await must not restore stale details.
             _adapterMetadataConnected = false;
+            _adapterConnectionFailure = null;
             AdapterMetadataText.Text =
                 J2534ConnectionPresentation.DisconnectedDetailsForLanguage(_unifiedEnglish);
             // StopMonitor requests cancellation and waits briefly, but retains
@@ -3559,6 +3563,7 @@ public sealed partial class MainWindow : Window
         ClearDiagnosticReadResult();
         // Stale information must not survive a failed replacement connection.
         _adapterMetadataConnected = false;
+        _adapterConnectionFailure = null;
         AdapterMetadataText.Text =
             J2534ConnectionPresentation.DisconnectedDetailsForLanguage(_unifiedEnglish);
         ConnectButton.IsEnabled = false;
@@ -3581,8 +3586,10 @@ public sealed partial class MainWindow : Window
             if (_closing) return;
             if (!result.connected)
             {
+                var failure = J2534ConnectionPresentation.ClassifyConnectionFailure(result.error);
+                _adapterConnectionFailure = failure;
                 AdapterMetadataText.Text = J2534ConnectionPresentation.LocalConnectionFailure(
-                    result.error, _unifiedEnglish);
+                    failure, _unifiedEnglish);
                 SetStatus(J2534PublicFailureActivity.Message(J2534PublicFailure.ConnectionRejected));
                 return;
             }
