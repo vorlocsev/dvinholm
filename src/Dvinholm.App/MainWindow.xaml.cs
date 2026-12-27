@@ -3581,6 +3581,8 @@ public sealed partial class MainWindow : Window
             if (_closing) return;
             if (!result.connected)
             {
+                AdapterMetadataText.Text = J2534ConnectionPresentation.LocalConnectionFailure(
+                    result.error, _unifiedEnglish);
                 SetStatus(J2534PublicFailureActivity.Message(J2534PublicFailure.ConnectionRejected));
                 return;
             }
