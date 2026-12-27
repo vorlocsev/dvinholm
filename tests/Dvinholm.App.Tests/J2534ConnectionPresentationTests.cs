@@ -1,7 +1,7 @@
 namespace Dvinholm.App.Tests;
 
 /// <summary>
-/// Eight offline contracts separating J2534 vendor metadata and read errors
+/// Offline contracts separating J2534 vendor metadata and read errors
 /// from Aurora home activity. No DLL, device, CAN frame or ECU is accessed.
 /// </summary>
 public sealed class J2534ConnectionPresentationTests
@@ -129,6 +129,25 @@ public sealed class J2534ConnectionPresentationTests
         Assert.DoesNotContain("SetStatus(\"Connected · J2534 · CAN · \"", connect);
         Assert.DoesNotContain("_session.AdapterVersionStatus", connect);
         Assert.Contains("ConnectButton.Content = AuroraUiText(\"Отключить\", \"Disconnect\");", connect);
+    }
+
+    [Theory]
+    [InlineData("Unsupported J2534 DLL architecture:", "Incompatible driver architecture", "Несовместимая архитектура")]
+    [InlineData("Unable to inspect the selected J2534 DLL.", "Cannot inspect", "Не удалось проверить")]
+    [InlineData("Unknown vendor error", "Connection failed", "Подключение не выполнено")]
+    public void LocalConnectionFailureIsBilingualAndNeverEchoesRawDiagnostics(
+        string prefix, string expectedEnglish, string expectedRussian)
+    {
+        var raw = prefix + " " + PrivatePath + " " + PrivateVin;
+        var en = J2534ConnectionPresentation.LocalConnectionFailure(raw, true);
+        var ru = J2534ConnectionPresentation.LocalConnectionFailure(raw, false);
+        Assert.Contains(expectedEnglish, en);
+        Assert.Contains(expectedRussian, ru);
+        foreach (var message in new[] { en, ru })
+        {
+            Assert.DoesNotContain(PrivatePath, message);
+            Assert.DoesNotContain(PrivateVin, message);
+        }
     }
 
     private static string MainXaml() => ReadSource("MainWindow.xaml");
