@@ -82,9 +82,14 @@ internal sealed unsafe class J2534Native : IJ2534SessionAdapter, IDisposable
             // Reject an x86/ARM64/malformed vendor image before invoking the
             // Windows loader. This is file-header inspection, not execution or
             // proof of a functional/signed J2534 implementation.
-            if (!J2534PeInspector.CanLoad(J2534PeInspector.Inspect(path),
-                    Environment.Is64BitProcess))
-                throw new BadImageFormatException("Unsupported J2534 DLL architecture.");
+            var architecture = J2534PeInspector.Inspect(path);
+            if (!J2534PeInspector.CanLoad(architecture, Environment.Is64BitProcess))
+            {
+                error = architecture == J2534PeArchitecture.Unknown
+                    ? "Unable to inspect the selected J2534 DLL. Check that the file exists, is readable, and has a supported PE header."
+                    : $"Unsupported J2534 DLL architecture: {architecture}. The application requires {(Environment.Is64BitProcess ? "x64" : "x86")}.";
+                return false;
+            }
 
             _dll = NativeLibrary.Load(path);
             _open = Get<PassThruOpen>("PassThruOpen");
