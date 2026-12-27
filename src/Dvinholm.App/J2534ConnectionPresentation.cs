@@ -52,18 +52,32 @@ internal static class J2534ConnectionPresentation
                versionText + " · " + capabilityText;
     }
 
-    internal static string LocalConnectionFailure(string? error, bool english)
+    internal enum ConnectionFailureKind { Architecture, Inspection, General }
+
+    internal static ConnectionFailureKind ClassifyConnectionFailure(string? error)
     {
-        // Never display raw adapter diagnostics or cleanup suffixes.
         if (error?.StartsWith("Unsupported J2534 DLL architecture:", StringComparison.Ordinal) == true)
-            return english ? "Incompatible driver architecture. Select a driver matching the application."
-                : "Несовместимая архитектура драйвера. Выберите драйвер соответствующей разрядности.";
+            return ConnectionFailureKind.Architecture;
         if (error?.StartsWith("Unable to inspect the selected J2534 DLL.", StringComparison.Ordinal) == true)
-            return english ? "Cannot inspect the driver file. Check its availability and PE format."
-                : "Не удалось проверить файл драйвера. Проверьте его доступность и формат PE.";
-        return english ? "Connection failed. Check the selected driver and adapter."
-            : "Подключение не выполнено. Проверьте выбранный драйвер и адаптер.";
+            return ConnectionFailureKind.Inspection;
+        return ConnectionFailureKind.General;
     }
+
+    internal static string LocalConnectionFailure(string? error, bool english) =>
+        LocalConnectionFailure(ClassifyConnectionFailure(error), english);
+
+    internal static string LocalConnectionFailure(ConnectionFailureKind kind, bool english) =>
+        kind switch
+        {
+            ConnectionFailureKind.Architecture => english
+                ? "Incompatible driver architecture. Select a driver matching the application."
+                : "Несовместимая архитектура драйвера. Выберите драйвер соответствующей разрядности.",
+            ConnectionFailureKind.Inspection => english
+                ? "Cannot inspect the driver file. Check its availability and PE format."
+                : "Не удалось проверить файл драйвера. Проверьте его доступность и формат PE.",
+            _ => english ? "Connection failed. Check the selected driver and adapter."
+                : "Подключение не выполнено. Проверьте выбранный драйвер и адаптер."
+        };
 
     private static string Clean(string? value, bool english = true)
     {
