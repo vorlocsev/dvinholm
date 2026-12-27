@@ -3,7 +3,7 @@ using Microsoft.Win32;
 namespace Dvinholm.App.Tests;
 
 /// <summary>
-/// Eight offline architecture checks. No vendor DLL is executed, no driver is
+/// Offline architecture checks. No vendor DLL is executed, no driver is
 /// installed, and none of these tests opens a J2534 session.
 /// </summary>
 public sealed class J2534PeInspectorTests
@@ -109,6 +109,27 @@ public sealed class J2534PeInspectorTests
         }
         finally { File.Delete(path); }
     }
+
+    [Fact]
+    public void UnsupportedArm64DriverReportsArchitectureWithoutDisclosingPath() =>
+        WithPe(0xaa64, path =>
+        {
+            var native = new J2534Native();
+            Assert.False(native.Load(path, out var error));
+            Assert.Contains("Arm64", error, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(Environment.Is64BitProcess ? "x64" : "x86", error);
+            Assert.DoesNotContain(path, error);
+        });
+
+    [Fact]
+    public void MalformedDriverReportsInspectionFailureWithoutDisclosingPath() =>
+        WithPe(0x8664, path =>
+        {
+            var native = new J2534Native();
+            Assert.False(native.Load(path, out var error));
+            Assert.Contains("Unable to inspect", error);
+            Assert.DoesNotContain(path, error);
+        }, validPe: false);
 
     [Fact]
     public void RegistryViewAndDllArchitectureMustBothMatch()
