@@ -1,7 +1,7 @@
 namespace Dvinholm.App.Tests;
 
 /// <summary>
-/// Eight offline contracts separating J2534 vendor metadata and read errors
+/// Offline contracts separating J2534 vendor metadata and read errors
 /// from Aurora home activity. No DLL, device, CAN frame or ECU is accessed.
 /// </summary>
 public sealed class J2534ConnectionPresentationTests
@@ -96,12 +96,20 @@ public sealed class J2534ConnectionPresentationTests
     public void RealUiRoutesReadAndConnectionActivityThroughTrustedTextAndResetsMetadata()
     {
         var source = MainWindowSource();
-        var readEventStart = source.IndexOf("_session.ReadError +=", StringComparison.Ordinal);
-        var readEventEnd = source.IndexOf("Closed += ", readEventStart, StringComparison.Ordinal);
-        Assert.True(readEventStart >= 0 && readEventEnd > readEventStart);
+        var readEventStart = source.IndexOf("_session.ReadErrorEpoch += errorEpoch =>", StringComparison.Ordinal);
+        Assert.True(readEventStart >= 0, "WinUI must use the originating CAN-bus error epoch.");
+        var readEventEnd = source.IndexOf("        };", readEventStart, StringComparison.Ordinal);
+        Assert.True(readEventEnd > readEventStart);
         var readEvent = source[readEventStart..readEventEnd];
-        Assert.Contains("if (!_closing && _connected)", readEvent);
-        Assert.Contains("SetStatus(J2534ConnectionPresentation.ReadErrorActivity);", readEvent);
+        var guard = readEvent.IndexOf(
+            "if (_closing || _session.ConnectionEpoch != errorEpoch)", StringComparison.Ordinal);
+        var clear = readEvent.IndexOf("ClearDiagnosticReadResult();", StringComparison.Ordinal);
+        var activity = readEvent.IndexOf(
+            "SetStatus(J2534ConnectionPresentation.ReadErrorActivity);", StringComparison.Ordinal);
+        Assert.Contains("DispatcherQueue.TryEnqueue(", readEvent);
+        Assert.True(guard > 0 && clear > guard && activity > clear,
+            "A delayed error cannot clear new-connection results or publish stale Aurora activity.");
+        Assert.Contains("if (_connected)", readEvent);
         Assert.DoesNotContain("ex.Message", readEvent);
         Assert.DoesNotContain("SanitizeDriverDiagnostic", readEvent);
 
@@ -112,12 +120,98 @@ public sealed class J2534ConnectionPresentationTests
         Assert.Contains("J2534ConnectionPresentation.LocalDetails(", connect);
         Assert.Contains("SetStatus(J2534ConnectionPresentation.ConnectedActivity);", connect);
         Assert.True(connect.Split(
-            "AdapterMetadataText.Text = J2534ConnectionPresentation.DisconnectedDetails;").Length >= 3);
+            "J2534ConnectionPresentation.DisconnectedDetailsForLanguage(_unifiedEnglish);").Length >= 3);
+        Assert.Contains("_adapterMetadataConnected = false;", connect);
+        Assert.Contains("_adapterMetadataConnected = true;", connect);
+        Assert.Contains("_session.AdapterVersion, _session.AdapterCapabilities, _unifiedEnglish", connect);
         Assert.DoesNotContain("versionText", connect);
         Assert.DoesNotContain("capabilityText", connect);
         Assert.DoesNotContain("SetStatus(\"Connected · J2534 · CAN · \"", connect);
         Assert.DoesNotContain("_session.AdapterVersionStatus", connect);
         Assert.Contains("ConnectButton.Content = AuroraUiText(\"Отключить\", \"Disconnect\");", connect);
+    }
+
+    [Theory]
+    [InlineData("Unsupported J2534 DLL architecture:", "Incompatible driver architecture", "Несовместимая архитектура")]
+    [InlineData("Unable to inspect the selected J2534 DLL.", "Cannot inspect", "Не удалось проверить")]
+    [InlineData("Unknown vendor error", "Connection failed", "Подключение не выполнено")]
+    public void LocalConnectionFailureIsBilingualAndNeverEchoesRawDiagnostics(
+        string prefix, string expectedEnglish, string expectedRussian)
+    {
+        var raw = prefix + " " + PrivatePath + " " + PrivateVin;
+        var failure = J2534ConnectionPresentation.ClassifyConnectionResult(false, raw);
+        Assert.NotNull(failure);
+        var en = J2534ConnectionPresentation.LocalConnectionFailure(failure.Value, true);
+        var ru = J2534ConnectionPresentation.LocalConnectionFailure(failure.Value, false);
+        Assert.Contains(expectedEnglish, en);
+        Assert.Contains(expectedRussian, ru);
+        foreach (var message in new[] { en, ru })
+        {
+            Assert.DoesNotContain(PrivatePath, message);
+            Assert.DoesNotContain(PrivateVin, message);
+        }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("PassThruOpen failed: Unsupported J2534 DLL architecture: x86")]
+    [InlineData("PassThruConnect failed: Unable to inspect the selected J2534 DLL.")]
+    public void RejectionWithoutAKnownDiagnosticStillHasAGenericFailure(string? diagnostic)
+    {
+        Assert.Equal(J2534ConnectionPresentation.ConnectionFailureKind.General,
+            J2534ConnectionPresentation.ClassifyConnectionResult(false, diagnostic));
+    }
+
+    [Fact]
+    public void SuccessNeverRetainsADiagnosticForTheNextLanguageSwitch()
+    {
+        Assert.Null(J2534ConnectionPresentation.ClassifyConnectionResult(true, string.Empty));
+        Assert.Null(J2534ConnectionPresentation.ClassifyConnectionResult(true,
+            "Unsupported J2534 DLL architecture: " + PrivatePath));
+    }
+
+    [Fact]
+    public void LateDriverFailureCannotReplaceAnotherAttemptOrReappearAfterEditing()
+    {
+        var state = new J2534ConnectionPresentation.FailureState();
+        var first = state.Reset();
+        var second = state.Reset();
+        Assert.False(state.TrySet(first, J2534ConnectionPresentation.ConnectionFailureKind.General));
+        Assert.Null(state.Current);
+        Assert.True(state.TrySet(second, J2534ConnectionPresentation.ConnectionFailureKind.Inspection));
+        Assert.False(state.TrySet(first, J2534ConnectionPresentation.ConnectionFailureKind.Architecture));
+        Assert.Equal(J2534ConnectionPresentation.ConnectionFailureKind.Inspection, state.Current);
+
+        state.Reset();
+        Assert.Null(state.Current);
+        Assert.False(state.TrySet(second, J2534ConnectionPresentation.ConnectionFailureKind.Inspection));
+        Assert.Null(state.Current);
+    }
+
+    [Fact]
+    public void InputEditsInvalidateFailuresButLanguageSwitchesOnlyRender()
+    {
+        var source = MainWindowSource();
+        Assert.Contains("CanConnectionMode.SelectionChanged += (_, _) => InvalidateAdapterConnectionFailure();", source);
+        foreach (var handler in new[] { "DllPath_TextChanged", "BaudRate_SelectionChanged" })
+        {
+            var start = source.IndexOf("private void " + handler + "(", StringComparison.Ordinal);
+            var end = source.IndexOf("private ", start + 1, StringComparison.Ordinal);
+            Assert.Contains("InvalidateAdapterConnectionFailure();", source[start..end]);
+        }
+
+        var invalidate = source.IndexOf("private void InvalidateAdapterConnectionFailure()", StringComparison.Ordinal);
+        var endInvalidate = source.IndexOf("private ", invalidate + 1, StringComparison.Ordinal);
+        Assert.Contains("_adapterConnectionFailure.Reset();", source[invalidate..endInvalidate]);
+        Assert.Contains("if (_adapterConnectionFailure.TrySet(settingsRevision, failure))", source);
+
+        var locale = source.IndexOf("private void RefreshLocalAdapterMetadataLanguage(", StringComparison.Ordinal);
+        var next = source.IndexOf("private void J2534Device_SelectionChanged(", locale, StringComparison.Ordinal);
+        Assert.Contains("LocalConnectionFailure(failure, _unifiedEnglish)", source[locale..next]);
+        Assert.DoesNotContain("InvalidateAdapterConnectionFailure(", source[locale..next]);
+        Assert.DoesNotContain("_adapterConnectionFailure.Reset(", source[locale..next]);
     }
 
     private static string MainXaml() => ReadSource("MainWindow.xaml");

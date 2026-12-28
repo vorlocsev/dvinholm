@@ -22,7 +22,7 @@ internal static class J2534PublicFailureActivity
     internal static string Message(J2534PublicFailure failure) => failure switch
     {
         J2534PublicFailure.ConnectionRejected =>
-            "J2534 connection failed. Check the selected 32-bit DLL, installed driver and CAN speed.",
+            $"J2534 connection failed. Check the selected {(Environment.Is64BitProcess ? 64 : 32)}-bit DLL, installed driver and CAN speed.",
         J2534PublicFailure.ConnectionFault =>
             "J2534 connection failed unexpectedly. Recheck the driver and reconnect.",
         J2534PublicFailure.DisconnectFault =>
