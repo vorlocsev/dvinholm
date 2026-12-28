@@ -260,6 +260,8 @@ jobs:
             'FullyQualifiedName~CemIdentityEvidenceReportTests'
             'FullyQualifiedName~AuroraCemConfigReferenceFilterTests'
             'FullyQualifiedName~J2534PeInspectorTests'
+            'FullyQualifiedName~J2534ConnectionPresentationTests'
+            'FullyQualifiedName~J2534PublicFailureActivityTests'
             'FullyQualifiedName~J2534AdapterAuditReportTests'
             'FullyQualifiedName~J2534RegistrationIdentityTests'
             'FullyQualifiedName~AuroraApprovedReferenceTests'

@@ -54,17 +54,39 @@ internal static class J2534ConnectionPresentation
 
     internal enum ConnectionFailureKind { Architecture, Inspection, General }
 
-    internal static ConnectionFailureKind ClassifyConnectionFailure(string? error)
+    // UI-thread state. Editing the settings or starting another attempt
+    // invalidates both a displayed failure and any pending completion.
+    internal sealed class FailureState
     {
+        private long _revision;
+        internal ConnectionFailureKind? Current { get; private set; }
+
+        internal long Reset()
+        {
+            Current = null;
+            return ++_revision;
+        }
+
+        internal bool TrySet(long revision, ConnectionFailureKind failure)
+        {
+            if (revision != _revision) return false;
+            Current = failure;
+            return true;
+        }
+    }
+
+    // Only the session's return value means success. A rejected connection
+    // with an empty diagnostic still needs a safe, generic failure message.
+    internal static ConnectionFailureKind? ClassifyConnectionResult(bool connected, string? error)
+    {
+        if (connected)
+            return null;
         if (error?.StartsWith("Unsupported J2534 DLL architecture:", StringComparison.Ordinal) == true)
             return ConnectionFailureKind.Architecture;
         if (error?.StartsWith("Unable to inspect the selected J2534 DLL.", StringComparison.Ordinal) == true)
             return ConnectionFailureKind.Inspection;
         return ConnectionFailureKind.General;
     }
-
-    internal static string LocalConnectionFailure(string? error, bool english) =>
-        LocalConnectionFailure(ClassifyConnectionFailure(error), english);
 
     internal static string LocalConnectionFailure(ConnectionFailureKind kind, bool english) =>
         kind switch

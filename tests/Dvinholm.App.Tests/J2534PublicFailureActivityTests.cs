@@ -14,7 +14,8 @@ public sealed class J2534PublicFailureActivityTests
     {
         var text = J2534PublicFailureActivity.Message(J2534PublicFailure.ConnectionRejected);
         Assert.Contains("connection failed", text);
-        Assert.Contains("32-bit DLL", text);
+        Assert.Contains(Environment.Is64BitProcess ? "64-bit DLL" : "32-bit DLL", text);
+        Assert.DoesNotContain(Environment.Is64BitProcess ? "32-bit DLL" : "64-bit DLL", text);
         Assert.Contains("CAN speed", text);
     }
 
@@ -89,7 +90,11 @@ public sealed class J2534PublicFailureActivityTests
         })
             Assert.Contains("J2534PublicFailureActivity.Message(J2534PublicFailure." +
                             kind + ")", section);
-        Assert.DoesNotContain("result.error)", section);
+        var worker = Between(section, "var connectTask = Task.Run(", "_connectTask = connectTask;");
+        Assert.Contains("return J2534ConnectionPresentation.ClassifyConnectionResult(connected, error);", worker);
+        Assert.DoesNotContain("result.error", section);
+        Assert.DoesNotContain("return (connected, error)", worker);
+        Assert.Contains("SetStatus(J2534PublicFailureActivity.Message(J2534PublicFailure.ConnectionRejected));", section);
         Assert.DoesNotContain("FormatSafeException(", section);
         Assert.DoesNotContain("monitorWarning", section);
         Assert.Contains("catch (Exception)", section);

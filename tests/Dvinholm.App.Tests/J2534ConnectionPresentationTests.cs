@@ -139,8 +139,10 @@ public sealed class J2534ConnectionPresentationTests
         string prefix, string expectedEnglish, string expectedRussian)
     {
         var raw = prefix + " " + PrivatePath + " " + PrivateVin;
-        var en = J2534ConnectionPresentation.LocalConnectionFailure(raw, true);
-        var ru = J2534ConnectionPresentation.LocalConnectionFailure(raw, false);
+        var failure = J2534ConnectionPresentation.ClassifyConnectionResult(false, raw);
+        Assert.NotNull(failure);
+        var en = J2534ConnectionPresentation.LocalConnectionFailure(failure.Value, true);
+        var ru = J2534ConnectionPresentation.LocalConnectionFailure(failure.Value, false);
         Assert.Contains(expectedEnglish, en);
         Assert.Contains(expectedRussian, ru);
         foreach (var message in new[] { en, ru })
@@ -148,6 +150,68 @@ public sealed class J2534ConnectionPresentationTests
             Assert.DoesNotContain(PrivatePath, message);
             Assert.DoesNotContain(PrivateVin, message);
         }
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("PassThruOpen failed: Unsupported J2534 DLL architecture: x86")]
+    [InlineData("PassThruConnect failed: Unable to inspect the selected J2534 DLL.")]
+    public void RejectionWithoutAKnownDiagnosticStillHasAGenericFailure(string? diagnostic)
+    {
+        Assert.Equal(J2534ConnectionPresentation.ConnectionFailureKind.General,
+            J2534ConnectionPresentation.ClassifyConnectionResult(false, diagnostic));
+    }
+
+    [Fact]
+    public void SuccessNeverRetainsADiagnosticForTheNextLanguageSwitch()
+    {
+        Assert.Null(J2534ConnectionPresentation.ClassifyConnectionResult(true, string.Empty));
+        Assert.Null(J2534ConnectionPresentation.ClassifyConnectionResult(true,
+            "Unsupported J2534 DLL architecture: " + PrivatePath));
+    }
+
+    [Fact]
+    public void LateDriverFailureCannotReplaceAnotherAttemptOrReappearAfterEditing()
+    {
+        var state = new J2534ConnectionPresentation.FailureState();
+        var first = state.Reset();
+        var second = state.Reset();
+        Assert.False(state.TrySet(first, J2534ConnectionPresentation.ConnectionFailureKind.General));
+        Assert.Null(state.Current);
+        Assert.True(state.TrySet(second, J2534ConnectionPresentation.ConnectionFailureKind.Inspection));
+        Assert.False(state.TrySet(first, J2534ConnectionPresentation.ConnectionFailureKind.Architecture));
+        Assert.Equal(J2534ConnectionPresentation.ConnectionFailureKind.Inspection, state.Current);
+
+        state.Reset();
+        Assert.Null(state.Current);
+        Assert.False(state.TrySet(second, J2534ConnectionPresentation.ConnectionFailureKind.Inspection));
+        Assert.Null(state.Current);
+    }
+
+    [Fact]
+    public void InputEditsInvalidateFailuresButLanguageSwitchesOnlyRender()
+    {
+        var source = MainWindowSource();
+        Assert.Contains("CanConnectionMode.SelectionChanged += (_, _) => InvalidateAdapterConnectionFailure();", source);
+        foreach (var handler in new[] { "DllPath_TextChanged", "BaudRate_SelectionChanged" })
+        {
+            var start = source.IndexOf("private void " + handler + "(", StringComparison.Ordinal);
+            var end = source.IndexOf("private ", start + 1, StringComparison.Ordinal);
+            Assert.Contains("InvalidateAdapterConnectionFailure();", source[start..end]);
+        }
+
+        var invalidate = source.IndexOf("private void InvalidateAdapterConnectionFailure()", StringComparison.Ordinal);
+        var endInvalidate = source.IndexOf("private ", invalidate + 1, StringComparison.Ordinal);
+        Assert.Contains("_adapterConnectionFailure.Reset();", source[invalidate..endInvalidate]);
+        Assert.Contains("if (_adapterConnectionFailure.TrySet(settingsRevision, failure))", source);
+
+        var locale = source.IndexOf("private void RefreshLocalAdapterMetadataLanguage(", StringComparison.Ordinal);
+        var next = source.IndexOf("private void J2534Device_SelectionChanged(", locale, StringComparison.Ordinal);
+        Assert.Contains("LocalConnectionFailure(failure, _unifiedEnglish)", source[locale..next]);
+        Assert.DoesNotContain("InvalidateAdapterConnectionFailure(", source[locale..next]);
+        Assert.DoesNotContain("_adapterConnectionFailure.Reset(", source[locale..next]);
     }
 
     private static string MainXaml() => ReadSource("MainWindow.xaml");

@@ -119,6 +119,8 @@ public sealed class J2534PeInspectorTests
             Assert.Contains("Arm64", error, StringComparison.OrdinalIgnoreCase);
             Assert.Contains(Environment.Is64BitProcess ? "x64" : "x86", error);
             Assert.DoesNotContain(path, error);
+            Assert.Equal(J2534ConnectionPresentation.ConnectionFailureKind.Architecture,
+                J2534ConnectionPresentation.ClassifyConnectionResult(false, error));
         });
 
     [Fact]
@@ -129,6 +131,8 @@ public sealed class J2534PeInspectorTests
             Assert.False(native.Load(path, out var error));
             Assert.Contains("Unable to inspect", error);
             Assert.DoesNotContain(path, error);
+            Assert.Equal(J2534ConnectionPresentation.ConnectionFailureKind.Inspection,
+                J2534ConnectionPresentation.ClassifyConnectionResult(false, error));
         }, validPe: false);
 
     [Fact]

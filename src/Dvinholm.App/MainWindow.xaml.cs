@@ -25,7 +25,7 @@ public sealed partial class MainWindow : Window
     private bool _connected;
     // Prevent a locale toggle during disconnect from restoring stale driver metadata.
     private bool _adapterMetadataConnected;
-    private J2534ConnectionPresentation.ConnectionFailureKind? _adapterConnectionFailure;
+    private readonly J2534ConnectionPresentation.FailureState _adapterConnectionFailure = new();
 #if DVINHOLM_DEVELOPMENT_FEATURES
     private DispatcherQueueTimer? _demoTimer;
     private uint _demoTick;
@@ -167,6 +167,7 @@ public sealed partial class MainWindow : Window
         LoadSavedBaudRate();
         BaudRate.SelectionChanged += BaudRate_SelectionChanged;
         BaudRate.SelectionChanged += (_, _) => RefreshDashboardSummary();
+        CanConnectionMode.SelectionChanged += (_, _) => InvalidateAdapterConnectionFailure();
         DllPath.Text = LoadSavedDllPath();
         DllPath.TextChanged += DllPath_TextChanged;
         Title = LatestBuildUpdater.CurrentWindowTitle;
@@ -2257,6 +2258,7 @@ public sealed partial class MainWindow : Window
 
     private void BaudRate_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
+        InvalidateAdapterConnectionFailure();
         if (BaudRate.SelectedItem is not ComboBoxItem item ||
             !uint.TryParse(item.Tag?.ToString(), out var baudRate))
             return;
@@ -2297,6 +2299,7 @@ public sealed partial class MainWindow : Window
 
     private void DllPath_TextChanged(object sender, TextChangedEventArgs e)
     {
+        InvalidateAdapterConnectionFailure();
         try
         {
             new J2534DllPathStore(DllPathSettingsFile).Save(DllPath.Text);
@@ -2312,6 +2315,14 @@ public sealed partial class MainWindow : Window
         // Manual edits invalidate a previously selected registration hint.
         // No registry rescan or native driver call is required.
         RefreshJ2534RegistrationHint();
+    }
+
+    private void InvalidateAdapterConnectionFailure()
+    {
+        var wasVisible = _adapterConnectionFailure.Current.HasValue;
+        _adapterConnectionFailure.Reset();
+        if (wasVisible)
+            RefreshLocalAdapterMetadataLanguage();
     }
 
     private void RefreshJ2534Devices_Click(object sender, RoutedEventArgs e) =>
@@ -2395,7 +2406,7 @@ public sealed partial class MainWindow : Window
         AdapterMetadataText.Text = _adapterMetadataConnected && _connected && _session.IsConnected
             ? J2534ConnectionPresentation.LocalDetails(
                 _session.AdapterVersion, _session.AdapterCapabilities, _unifiedEnglish)
-            : _adapterConnectionFailure is { } failure
+            : _adapterConnectionFailure.Current is { } failure
                 ? J2534ConnectionPresentation.LocalConnectionFailure(failure, _unifiedEnglish)
                 : J2534ConnectionPresentation.DisconnectedDetailsForLanguage(_unifiedEnglish);
         RefreshJ2534RegistrationHint();
@@ -3457,7 +3468,7 @@ public sealed partial class MainWindow : Window
             // Invalidate local vendor metadata before awaiting monitor teardown:
             // a RU/EN toggle during that await must not restore stale details.
             _adapterMetadataConnected = false;
-            _adapterConnectionFailure = null;
+            _adapterConnectionFailure.Reset();
             AdapterMetadataText.Text =
                 J2534ConnectionPresentation.DisconnectedDetailsForLanguage(_unifiedEnglish);
             // StopMonitor requests cancellation and waits briefly, but retains
@@ -3563,7 +3574,7 @@ public sealed partial class MainWindow : Window
         ClearDiagnosticReadResult();
         // Stale information must not survive a failed replacement connection.
         _adapterMetadataConnected = false;
-        _adapterConnectionFailure = null;
+        var settingsRevision = _adapterConnectionFailure.Reset();
         AdapterMetadataText.Text =
             J2534ConnectionPresentation.DisconnectedDetailsForLanguage(_unifiedEnglish);
         ConnectButton.IsEnabled = false;
@@ -3574,7 +3585,9 @@ public sealed partial class MainWindow : Window
         var connectTask = Task.Run(() =>
         {
             var connected = _session.Connect(dllPath, baud, out var error, extended: extendedChannel);
-            return (connected, error);
+            // Keep the driver's text on the worker. The UI can retain only
+            // a failure category and render it in the current language.
+            return J2534ConnectionPresentation.ClassifyConnectionResult(connected, error);
         });
         // Track the actual native connect operation. Its UI continuation must
         // check _closing before inspecting session properties after this await.
@@ -3582,14 +3595,12 @@ public sealed partial class MainWindow : Window
         CanConnectionMode.IsEnabled = false;
         try
         {
-            var result = await connectTask;
+            var connectionFailure = await connectTask;
             if (_closing) return;
-            if (!result.connected)
+            if (connectionFailure is { } failure)
             {
-                var failure = J2534ConnectionPresentation.ClassifyConnectionFailure(result.error);
-                _adapterConnectionFailure = failure;
-                AdapterMetadataText.Text = J2534ConnectionPresentation.LocalConnectionFailure(
-                    failure, _unifiedEnglish);
+                if (_adapterConnectionFailure.TrySet(settingsRevision, failure))
+                    RefreshLocalAdapterMetadataLanguage();
                 SetStatus(J2534PublicFailureActivity.Message(J2534PublicFailure.ConnectionRejected));
                 return;
             }
